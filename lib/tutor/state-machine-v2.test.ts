@@ -154,6 +154,56 @@ describe("v2 end-to-end tutor state", () => {
     await expect(submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "A different payload.", "final-reflection-001")).rejects.toThrow(/different content/i);
   });
 
+  it("does not ask the closing reflection as an ordinary question before the final phase is complete", async () => {
+    const closing = "Looking back over the whole case, which factor had the biggest impact on your plan, and why?";
+    vi.spyOn(tutor, "evaluateWithFallback")
+      .mockResolvedValueOnce(result({ classification: "partial", criteriaMet: ["private-evidence"], nextQuestion: closing }))
+      .mockResolvedValueOnce(result({ classification: "correct", criteriaMet: ["private-observation"] }));
+    const started = await start(1, 8, [{ id: "closing", strategy: "reflect", question: closing }]);
+    const first = await submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "I would reassess after a few months and change the plan if there is no progress.");
+    expect(first.session.state.phaseProgress?.["1"]?.criteriaMet).toEqual(["private-evidence"]);
+    expect(first.session.state.reflectionAsked).toBe(false);
+    expect(first.session.messages.at(-1)?.content).not.toContain(closing);
+    const second = await submitStudentAnswer(first.session.id, DEMO_STUDENT_ID, "The remaining finding is visible in the record.");
+    expect(second.session.state.reflectionAsked).toBe(true);
+    expect(second.session.messages.at(-1)?.content).toContain(closing);
+  });
+
+  it("starts a repeated confident correction before neutral support, never echoing a wrong proposed plan", async () => {
+    const generate = vi.spyOn(support, "generateTutorSupport");
+    vi.spyOn(tutor, "evaluateWithFallback").mockResolvedValue(result({ classification: "wrong", confidence: 0.96,
+      misconceptionKey: "horizontal", nextQuestion: "One plan is to label both molars horizontal. What do you think?" }));
+    let bundle = await start(1);
+    bundle = await submitStudentAnswer(bundle.session.id, DEMO_STUDENT_ID, "The molars are horizontal.");
+    bundle = await submitStudentAnswer(bundle.session.id, DEMO_STUDENT_ID, "They look horizontal on the OPG.");
+    const message = bundle.session.messages.at(-1)!;
+    expect(message.content).toMatch(/^That statement is incorrect\./);
+    expect(message.content).not.toMatch(/horizontal/i);
+    expect(message.moveType).toBe("correction");
+    expect(message.supportProvider).toBe("deterministic");
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("asks the authored end-position question before mechanics when that phase rule applies", async () => {
+    const started = await start(1);
+    const read = repository.getSession.bind(repository);
+    vi.spyOn(repository, "getSession").mockImplementation(async (id) => {
+      const bundle = await read(id);
+      if (!bundle) return bundle;
+      const phase = bundle.case.phases[0];
+      return { ...bundle, case: { ...bundle.case, phases: [{ ...phase,
+        rubric: [{ id: "private-observation", text: "Describes the end point and works backwards from it." }, phase.rubric[1]],
+        tutorGuidance: ["Discuss the end position before mechanics."],
+        exampleQuestions: ["Where will each lower molar end up at the end of treatment?"],
+      }] } };
+    });
+    vi.spyOn(tutor, "evaluateWithFallback").mockResolvedValue(result({ nextQuestion: "What can the springs do to the bite?" }));
+    const reply = await submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "The springs could be challenging.");
+    expect(reply.session.messages.at(-1)?.content).toContain("Where will each lower molar end up at the end of treatment?");
+    expect(reply.session.evaluations.at(-1)?.targetCriterionId).toBe("private-observation");
+    expect(reply.session.state.phaseProgress?.["1"]?.criteriaMet).toEqual([]);
+  });
+
   it("ceiling reveal waits for application, then reflection, and summary records support", async () => {
     const evaluate = vi.spyOn(tutor, "evaluateWithFallback").mockResolvedValue(result());
     let bundle = await start(1, 2);

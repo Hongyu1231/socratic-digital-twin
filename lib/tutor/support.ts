@@ -5,9 +5,11 @@ import { z } from "zod";
 
 import type { TutorEvaluateInput } from "@/lib/domain";
 import { createOpenAIClient } from "@/lib/tutor/openai-client";
+import { tutorReasoningOptions } from "@/lib/tutor/openai-options";
 import { getConfiguredTutorProvider, requireTutorProviderCredentials } from "@/lib/tutor/provider-config";
 import { tutorProviderTimeout } from "@/lib/tutor/request-budget";
 import { hasAskedQuestion } from "@/lib/tutor/questions";
+import { logProviderFailure, safeProviderLogLabel } from "@/lib/tutor/provider-errors";
 
 export type TutorSupportInput = Omit<TutorEvaluateInput, "answer" | "attempt" | "support"> & {
   answer?: string;
@@ -32,6 +34,7 @@ export const TUTOR_SUPPORT_INSTRUCTIONS = [
   "If the resident has made a specific, supported correct point, begin with a brief acknowledgement of that point, then move on. If there is no such point, omit the praise; never invent a correct point or praise an incorrect statement.",
   "Say 'features of the malocclusion' rather than 'bite findings'. Avoid report-style wording such as 'you weighed', 'placed X against Y' and 'what evidence would support'. Prefer natural language such as 'you've thought about', 'have another look at' and 'why might you'.",
   "At level 1, write at most 40 words in total. Put one hypothetical plan or interpretation to the learner in a sentence or two, then ask one plain question about it. Do not supply the correct answer or assert that the hypothetical is a fact about this patient.",
+  "Never present the learner's incorrect claim as the suggested hypothetical or plan, even when asking the learner to examine it. Choose a different neutral approach that does not repeat or endorse the claim.",
   "A good level 1 turn looks like this: \"One plan is to start treatment from a single X-ray view. What might that plan miss?\" It shows the style only. Write your own plan about the supplied target.",
   "At level 2, write at most 60 words in total. Say the finding in targetCriterion.revealText, or its text if no revealText is supplied, in plain words, then ask one plain question about using it. Do not add any finding or treatment constraint beyond the supplied point.",
   "askedQuestions lists every tutor question already asked in this session, across all phases. Never ask any of them again and never reword one of them.",
@@ -41,16 +44,20 @@ export const TUTOR_SUPPORT_INSTRUCTIONS = [
 export const SUPPORT_MAX_WORDS = { 1: 40, 2: 60 } as const;
 
 export function validateTutorSupportOutput(raw: unknown, input: TutorSupportInput): string | null {
+  return inspectTutorSupportOutput(raw, input).content;
+}
+
+function inspectTutorSupportOutput(raw: unknown, input: TutorSupportInput): { content: string | null; rejection?: string } {
   const parsed = tutorSupportOutputSchema.safeParse(raw);
-  if (!parsed.success) return null;
+  if (!parsed.success) return { content: null, rejection: "schema" };
   const { content, targetCriterionId, supportLevel } = parsed.data;
-  if (targetCriterionId !== input.support.targetCriterion.id || supportLevel !== input.support.level) return null;
-  if (content.split(/\s+/).length > SUPPORT_MAX_WORDS[supportLevel]) return null;
-  if (!/[?？]$/.test(content)) return null;
-  if (/\b(?:rubric|criteria|criterion|phase goal)\b|review point\s*:|suppose a colleague/i.test(content)) return null;
-  if (content.includes(input.support.targetCriterion.id)) return null;
+  if (targetCriterionId !== input.support.targetCriterion.id || supportLevel !== input.support.level) return { content: null, rejection: "target_mismatch" };
+  if (content.split(/\s+/).length > SUPPORT_MAX_WORDS[supportLevel]) return { content: null, rejection: "word_limit" };
+  if (!/[?？]$/.test(content)) return { content: null, rejection: "question_position" };
+  if (/\b(?:rubric|criteria|criterion|phase goal)\b|review point\s*:|suppose a colleague/i.test(content)) return { content: null, rejection: "internal_wording" };
+  if (content.includes(input.support.targetCriterion.id)) return { content: null, rejection: "criterion_id" };
   const goal = input.phase.goal.trim().toLowerCase();
-  if (goal.length >= 12 && content.toLowerCase().includes(goal)) return null;
+  if (goal.length >= 12 && content.toLowerCase().includes(goal)) return { content: null, rejection: "phase_goal" };
   const earlierTutorContent = [
     ...(input.askedQuestions ?? []),
     ...(input.currentQuestion ? [input.currentQuestion] : []),
@@ -58,8 +65,8 @@ export function validateTutorSupportOutput(raw: unknown, input: TutorSupportInpu
       .filter((turn) => turn.sender === "ai")
       .map((turn) => turn.content),
   ];
-  if (hasAskedQuestion(content, earlierTutorContent)) return null;
-  return content;
+  if (hasAskedQuestion(content, earlierTutorContent)) return { content: null, rejection: "repeated_question" };
+  return { content };
 }
 
 export async function generateTutorSupport(input: TutorSupportInput): Promise<{ content: string; source: "openai" | "claude" } | null> {
@@ -68,6 +75,7 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
   // Configuration errors stay visible; only provider/generation failures are recoverable.
   const { apiKey, model } = requireTutorProviderCredentials(provider);
   const timeout = tutorProviderTimeout(input.timeoutMs);
+  const deadline = Date.now() + timeout;
   const quotedInput = JSON.stringify({
     support: input.support,
     phaseTitle: input.phase.title,
@@ -78,28 +86,58 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
     studentAnswer: input.answer ?? null,
   });
   try {
-    let raw: unknown;
-    if (provider === "openai") {
-      const response = await createOpenAIClient(apiKey).responses.parse({
-        model, store: false, max_output_tokens: 1200,
-        instructions: TUTOR_SUPPORT_INSTRUCTIONS, input: quotedInput,
-        text: { format: zodTextFormat(tutorSupportOutputSchema, "tutor_support") },
-      }, { timeout, maxRetries: 0 });
-      if (response.status !== "completed") return null;
-      raw = response.output_parsed;
-    } else {
-      const response = await new Anthropic({ apiKey }).messages.parse({
-        model, max_tokens: 800, system: TUTOR_SUPPORT_INSTRUCTIONS,
-        messages: [{ role: "user", content: quotedInput }],
-        output_config: { format: zodOutputFormat(tutorSupportOutputSchema) },
-      }, { timeout, maxRetries: 0 });
-      if (response.stop_reason !== "end_turn") return null;
-      raw = response.parsed_output;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const remaining = Math.floor(deadline - Date.now());
+      if (remaining < 1_000) return null;
+      const instructions = attempt === 0 ? TUTOR_SUPPORT_INSTRUCTIONS
+        : `${TUTOR_SUPPORT_INSTRUCTIONS} The previous response exceeded the word limit. Rewrite more briefly: use at most ${input.support.level === 1 ? 30 : 50} words including any acknowledgement and the final question. Preserve the supplied clinical point and do not cut a sentence short.`;
+      let raw: unknown;
+      if (provider === "openai") {
+        const response = await createOpenAIClient(apiKey).responses.parse({
+          model, store: false, max_output_tokens: 2400,
+          ...tutorReasoningOptions(model, "support"),
+          instructions, input: quotedInput,
+          text: { format: zodTextFormat(tutorSupportOutputSchema, "tutor_support") },
+        }, { timeout: remaining, maxRetries: 0 });
+        if (response.status !== "completed") {
+          const safeModel = safeProviderLogLabel(model);
+          const safeReason = safeProviderLogLabel(response.incomplete_details?.reason, 80);
+          console.error("Tutor support response incomplete", {
+            provider,
+            ...(safeModel ? { model: safeModel } : {}),
+            responseStatus: response.status,
+            ...(safeReason ? { reason: safeReason } : {}),
+          });
+          return null;
+        }
+        raw = response.output_parsed;
+      } else {
+        const response = await new Anthropic({ apiKey }).messages.parse({
+          model, max_tokens: 800, system: instructions,
+          messages: [{ role: "user", content: quotedInput }],
+          output_config: { format: zodOutputFormat(tutorSupportOutputSchema) },
+        }, { timeout: remaining, maxRetries: 0 });
+        if (response.stop_reason !== "end_turn") return null;
+        raw = response.parsed_output;
+      }
+      const { content, rejection } = inspectTutorSupportOutput(raw, input);
+      if (!content) {
+        const safeModel = safeProviderLogLabel(model);
+        console.error("Tutor support output rejected", {
+          provider,
+          ...(safeModel ? { model: safeModel } : {}),
+          outputPresent: raw !== null && raw !== undefined,
+          rejection,
+        });
+      }
+      if (content) return { content, source: provider };
+      // A long but otherwise valid response gets one bounded rewrite. Never
+      // truncate clinical wording or accept other rejected content.
+      if (rejection !== "word_limit") return null;
     }
-    const content = validateTutorSupportOutput(raw, input);
-    return content ? { content, source: provider } : null;
+    return null;
   } catch (error) {
-    console.error("Tutor support unavailable", { provider, errorType: error instanceof Error ? error.name : "unknown" });
+    logProviderFailure("Tutor support unavailable", provider, error);
     return null;
   }
 }

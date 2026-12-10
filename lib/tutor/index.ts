@@ -2,6 +2,7 @@ import { ClaudeTutor } from "@/lib/tutor/claude";
 import { DeterministicTutor } from "@/lib/tutor/deterministic";
 import { OpenAITutor } from "@/lib/tutor/openai";
 import { getConfiguredTutorProvider, requireTutorProviderCredentials } from "@/lib/tutor/provider-config";
+import { logProviderFailure } from "@/lib/tutor/provider-errors";
 
 export type TutorEngine = OpenAITutor | ClaudeTutor | DeterministicTutor;
 
@@ -29,17 +30,7 @@ export async function evaluateWithFallback(
   try {
     return await engine.evaluate(input);
   } catch (error) {
-    const requestId = (() => {
-      if (!error || typeof error !== "object") return "unavailable";
-      const candidate = error as { _request_id?: unknown; request_id?: unknown };
-      const value = candidate._request_id ?? candidate.request_id;
-      return value ? String(value) : "unavailable";
-    })();
-    console.error("Tutor fallback", {
-      provider: engine.mode,
-      requestId,
-      errorType: error instanceof Error ? error.name : "unknown",
-    });
+    logProviderFailure("Tutor fallback", engine.mode, error);
     if (engine.mode === "deterministic") throw error;
     const fallback = await new DeterministicTutor().evaluate(input);
     return { ...fallback, fallbackFrom: engine.mode };
