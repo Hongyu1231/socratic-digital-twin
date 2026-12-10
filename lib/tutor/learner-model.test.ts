@@ -82,6 +82,37 @@ describe("learner evidence reconciliation", () => {
     expect(second.phaseEvidence?.["2"].completed).toBe(false);
   });
 
+  it("closes supported-phase gaps when every rubric criterion is met", () => {
+    const initial = { ...state, strengths: [], weaknesses: [], previousErrors: [], phaseEvidence: {} };
+    const gap = "Needs to explain how monitoring would change the plan";
+    const first = mergeLearnerEvidence(initial, {
+      addStrengths: [], addWeaknesses: [gap], addErrors: ["Skipped the monitoring checkpoint"], masteryDelta: 0,
+    }, "partial", { phaseOrder: 6, phaseComplete: false });
+
+    const resolved = mergeLearnerEvidence({ ...initial, ...first }, {
+      addStrengths: ["Names a monitoring checkpoint and a fallback"], addWeaknesses: [], addErrors: [], masteryDelta: 0,
+    }, "partial", { phaseOrder: 6, phaseComplete: false, phaseCriteriaComplete: true });
+
+    expect(resolved.weaknesses).toEqual([]);
+    expect(resolved.previousErrors).toEqual([]);
+    expect(resolved.phaseEvidence?.["6"]).toMatchObject({ completed: true, weaknesses: [], previousErrors: [] });
+  });
+
+  it("keeps supported-phase gaps while any rubric criterion is still missing", () => {
+    const initial = { ...state, strengths: [], weaknesses: [], previousErrors: [], phaseEvidence: {} };
+    const gap = "Needs to explain how monitoring would change the plan";
+    const first = mergeLearnerEvidence(initial, {
+      addStrengths: [], addWeaknesses: [gap], addErrors: [], masteryDelta: 0,
+    }, "partial", { phaseOrder: 6, phaseComplete: false });
+
+    const unresolved = mergeLearnerEvidence({ ...initial, ...first }, {
+      addStrengths: ["Identifies the treatment challenge"], addWeaknesses: [], addErrors: [], masteryDelta: 0,
+    }, "partial", { phaseOrder: 6, phaseComplete: false, phaseCriteriaComplete: false });
+
+    expect(unresolved.weaknesses).toEqual([`Phase 6: ${gap}`]);
+    expect(unresolved.phaseEvidence?.["6"].completed).toBe(false);
+  });
+
   it("does not accept phaseComplete as resolution for a partial answer", () => {
     const result = mergeLearnerEvidence({ ...state, phaseEvidence: {} }, {
       addStrengths: [], addWeaknesses: ["Explain the supporting evidence"], addErrors: [], masteryDelta: 0,

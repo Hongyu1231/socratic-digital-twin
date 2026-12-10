@@ -9,13 +9,14 @@ import { applyHumanizationExperiment, type ExperimentDecision } from "@/lib/expe
 import { contentHash } from "@/lib/experiments/privacy";
 import { selectTutorMove } from "@/lib/tutor/question-planner";
 import { mergeLearnerEvidence } from "@/lib/tutor/learner-model";
-import { buildStudentVisibleTutorReply } from "@/lib/tutor/correction-policy";
+import { buildStudentVisibleTutorReply, EXPLICIT_CORRECTION_CONFIDENCE, shouldExplicitlyCorrect } from "@/lib/tutor/correction-policy";
 import { getTeachingContextWithTrace, getTeachingContextWithTraceAsync } from "@/lib/materials/retrieval";
 import { normalizeCriterionTags, phaseCriteria } from "@/lib/tutor/criteria";
 import { avoidRepeatedQuestion, progressPhase, requestHelpProgress, supportQuestion, supportTarget } from "@/lib/tutor/progression";
 import { remainingTutorRequestMs, startTutorRequestBudget } from "@/lib/tutor/request-budget";
 import { stepUpAcknowledgement, supportedPhaseAcknowledgement } from "@/lib/tutor/acknowledgement";
 import { hasAskedQuestion, normalizeQuestion, questionTexts } from "@/lib/tutor/questions";
+import { enforceEndPositionFirst } from "@/lib/tutor/end-position-order";
 
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 export const HELP_REQUEST_MARKER = "Requested more help";
@@ -202,17 +203,18 @@ export async function submitTutorHelp(
         timeoutMs: supportTimeoutMs,
       });
     }
-  } catch (error) {
-    if (transition.state.supportLevel === 1) throw new HelpGenerationRetryableError(undefined, { cause: error });
-    // A deterministic level-2 reveal is always available from the criterion;
-    // a provider failure must not strand the learner at level 1.
+  } catch {
+    // Help must remain usable during a transient provider outage. The fixed
+    // step-up is ungraded and does not award rubric credit.
     generated = null;
   }
   if (generated && hasAskedQuestion(generated.content, askedQuestions)) generated = null;
-  if (transition.state.supportLevel === 1 && !generated?.content?.trim()) {
-    throw new HelpGenerationRetryableError();
+  let supportContent: string;
+  try {
+    supportContent = generated?.content?.trim() || supportQuestion(phase, transition.state, askedQuestions);
+  } catch (error) {
+    throw new HelpGenerationRetryableError(undefined, { cause: error });
   }
-  const supportContent = generated?.content?.trim() || supportQuestion(phase, transition.state, askedQuestions);
   const configuredProvider = getTutorMode();
   const supportProvider = generated?.source ?? "deterministic";
   const supportFallbackFrom = !generated && configuredProvider !== "deterministic" ? configuredProvider : undefined;
@@ -389,13 +391,13 @@ async function performStudentAnswer(
     Boolean(tutorMove?.blockAdvancement));
   // The step up is decided only after the answer is graded, so the dedicated
   // ungraded support helper writes the level 1 plan or level 2 reveal. Any
-  // failure uses the fixed text (the explicit Help path has stricter retry
-  // semantics for a missing level-1 hypothetical).
+  // failure uses the same fixed fallback as an explicit Help request.
   const target = progress?.escalated ? supportTarget(phase, progress.state) : undefined;
+  const confidentWrong = result.classification === "wrong" && result.confidence >= EXPLICIT_CORRECTION_CONFIDENCE;
   let supportReply: string | undefined;
   let supportProvider: TutorMessage["supportProvider"];
   const supportTimeoutMs = remainingTutorRequestMs(requestDeadline);
-  if (progress?.escalated && target && progress.state.supportLevel !== 0 && getTutorMode() !== "deterministic" && supportTimeoutMs > 0) {
+  if (progress?.escalated && !confidentWrong && target && progress.state.supportLevel !== 0 && getTutorMode() !== "deterministic" && supportTimeoutMs > 0) {
     try {
       const written = await generateTutorSupport({
         ...tutorInput,
@@ -424,6 +426,9 @@ async function performStudentAnswer(
   const evidence = isReflectionAnswer ? bundle.session.state : mergeLearnerEvidence(bundle.session.state, memoryPatch, result.classification, {
     phaseOrder: phase.order,
     phaseComplete: phaseComplete && !supported,
+    phaseCriteriaComplete: progress
+      ? phaseCriteria(phase).every((criterion) => progress.state.criteriaMet.includes(criterion.id))
+      : false,
   });
   const appliedStrategy = tutorMove?.strategy ?? result.strategy;
 
@@ -501,7 +506,7 @@ async function performStudentAnswer(
   // Completion must never wait for an external model. The database enqueues an
   // optional LLM enhancement after this deterministic summary is committed.
   const summary = sessionComplete ? buildSessionSummary(allEvaluations, nextState, true) : null;
-  const proposedQuestion = sessionComplete
+  let proposedQuestion = sessionComplete
     ? `You have completed all ${orderedPhases.length} ${orderedPhases.length === 1 ? "phase" : "phases"}. Your learning summary is ready.`
     : askReflection
       ? reflectMove?.question ?? "Looking back, which finding had the greatest influence on your decision?"
@@ -510,27 +515,42 @@ async function performStudentAnswer(
       : progress?.escalated
         ? supportReply ?? supportQuestion(phase, progress.state, askedQuestions)
       : tutorMove?.question ?? result.nextQuestion;
+  // The model sees the entire phase, including the authored closing move. It
+  // can reproduce that question before the rubric is complete even when the
+  // move selector itself excludes reflections. Reserve it for actual closure.
+  const blockedPrematureReflection = Boolean(!phaseComplete && !isReflectionAnswer && reflectMove && hasAskedQuestion(proposedQuestion, [reflectMove.question]));
+  if (blockedPrematureReflection && reflectMove) {
+    proposedQuestion = phase.exampleQuestions.find((question) => !hasAskedQuestion(question, [...askedQuestions, reflectMove.question]))
+      ?? "Which remaining point would you explore next?";
+  }
+  const endPositionQuestion = !phaseComplete && !isReflectionAnswer && progress && !progress.escalated
+    ? enforceEndPositionFirst({ phase, progress: progress.state, answer: content, proposedQuestion, askedQuestions })
+    : null;
+  if (endPositionQuestion) proposedQuestion = endPositionQuestion.question;
   // Compare the actual question, including when it is scripted.
   const baseQuestion = sessionComplete || progress?.escalated ? proposedQuestion
     : avoidRepeatedQuestion(proposedQuestion, askedQuestions, phaseComplete ? nextPhaseRecord : phase, attempt);
   // Log the actual displayed target, not a discarded model/script proposal.
-  if (phaseComplete || isReflectionAnswer || baseQuestion !== proposedQuestion) evaluation.targetCriterionId = undefined;
+  const explicitCorrection = shouldExplicitlyCorrect({ ...result, misconceptionKey }, bundle.session.evaluations, phase.order, bundle.case.correctionProbes ?? 1);
+  if (phaseComplete || isReflectionAnswer || baseQuestion !== proposedQuestion || blockedPrematureReflection || (explicitCorrection && !progress?.escalated)) evaluation.targetCriterionId = undefined;
   else if (progress?.escalated) evaluation.targetCriterionId = progress.state.supportLevel === 2 || supportReply ? target?.id : undefined;
+  else if (endPositionQuestion && !explicitCorrection) evaluation.targetCriterionId = endPositionQuestion.targetCriterionId;
   // Correction is independent of scaffolding: escalating must not suppress
   // the promised explicit verdict on a repeated high-confidence wrong answer.
   const nextQuestion = sessionComplete ? baseQuestion : buildStudentVisibleTutorReply(
     { ...result, misconceptionKey, nextQuestion: baseQuestion }, bundle.session.evaluations, phase.order,
-    { hasScriptedMove: Boolean(scriptedMove), correctionProbes: bundle.case.correctionProbes ?? 1 },
+    { hasScriptedMove: Boolean(scriptedMove), correctionProbes: bundle.case.correctionProbes ?? 1,
+      safeCorrectionFollowUp: progress?.escalated && confidentWrong ? baseQuestion : undefined },
   );
   // A supported phase keeps the model's own acknowledgement unless it is
   // missing, invalid or claims mastery. The supported flag itself is unchanged.
-  const acknowledgement = isReflectionAnswer ? undefined
+  const acknowledgement = isReflectionAnswer || confidentWrong ? undefined
     : phaseComplete && supported ? supportedPhaseAcknowledgement(result.acknowledgement)
       : progress?.escalated ? stepUpAcknowledgement(result.acknowledgement)
         : result.acknowledgement;
   const moveType: TutorMessage["moveType"] = askReflection ? "reflection" : phaseComplete || sessionComplete ? "transition"
-    : progress?.escalated ? progress.state.supportLevel === 2 ? "reveal" : "hypothetical"
-      : nextQuestion.startsWith("That statement is incorrect.") ? "correction" : "question";
+    : nextQuestion.startsWith("That statement is incorrect.") ? "correction"
+      : progress?.escalated ? progress.state.supportLevel === 2 ? "reveal" : "hypothetical" : "question";
   const aiMessage: TutorMessage = {
     id: crypto.randomUUID(),
     sessionId,
@@ -549,7 +569,7 @@ async function performStudentAnswer(
     completedWithSupport: supported,
     ...(progress?.escalated ? {
       supportProvider: supportProvider ?? "deterministic",
-      ...(!supportProvider && getTutorMode() !== "deterministic" ? { supportFallbackFrom: getTutorMode() as "openai" | "claude" } : {}),
+      ...(!supportProvider && !confidentWrong && getTutorMode() !== "deterministic" ? { supportFallbackFrom: getTutorMode() as "openai" | "claude" } : {}),
     } : {}),
   };
 
