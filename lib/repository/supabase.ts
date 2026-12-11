@@ -33,6 +33,7 @@ import {
   type CaseAttachmentDiagnostic,
 } from "@/lib/repository/case-attachments";
 import { assertCaseStatusTransition } from "@/lib/repository/case-status";
+import { summaryGenerationStatus } from "@/lib/repository/summary-generation";
 import { getTutorMode } from "@/lib/tutor";
 import { latestTutorRuntime } from "@/lib/tutor/runtime";
 import { reconcileLearnerStateEvidence } from "@/lib/tutor/learner-model";
@@ -276,32 +277,6 @@ function mapClass(row: Row, memberRows: Row[]): TeachingClass {
     createdAt: row.created_at,
     members,
   };
-}
-
-type SummaryGenerationStatus = "pending" | "ready" | "failed";
-
-function summaryGenerationStatus(sessionRow: Row, context: Row, jobRow: Row | null): SummaryGenerationStatus {
-  const explicit = context.summaryGenerationStatus ?? context.summary_generation_status;
-  if (explicit === "pending" || explicit === "ready" || explicit === "failed") return explicit;
-  if (sessionRow.summary_generation_status === "pending" || sessionRow.summary_generation_status === "ready" || sessionRow.summary_generation_status === "failed") {
-    return sessionRow.summary_generation_status;
-  }
-  if (sessionRow.status !== "completed") return "ready";
-  switch (jobRow?.status) {
-    case "failed":
-      return "failed";
-    case "completed":
-    case "succeeded":
-    case "ready":
-      return "ready";
-    case "pending":
-    case "queued":
-    case "processing":
-    case "retrying":
-      return "pending";
-    default:
-      return context.summary ? "ready" : "pending";
-  }
 }
 
 export function mapMessage(row: Row): TutorMessage {

@@ -9,6 +9,7 @@ import {
   parseSummaryProvider,
   reconcileGeneratedSummary,
   SUMMARY_INSTRUCTIONS,
+  summaryPromptPayload,
   validateSummary,
 } from "../../functions/session-summary-worker/summary-worker-core";
 
@@ -34,7 +35,7 @@ describe("session summary worker core", () => {
   });
 
   it("builds a strict Responses API request for a non-empty summary", () => {
-    const body = buildOpenAiResponsesBody({ session: { id: "session-1" } }, "gpt-5.6-luna");
+    const body = buildOpenAiResponsesBody({ session: { id: "session-1", context: { summary: validSummary } }, evaluations: [{ feedback: "historical answer" }] }, "gpt-5.6-luna");
 
     expect(OPENAI_RESPONSES_URL).toBe("https://api.openai.com/v1/responses");
     expect(body).toMatchObject({
@@ -55,7 +56,15 @@ describe("session summary worker core", () => {
         },
       },
     });
-    expect(JSON.parse(body.input)).toEqual({ session: { id: "session-1" } });
+    expect(JSON.parse(body.input)).toEqual({ session: { context: { summary: validSummary } } });
+    expect(body.input).not.toContain("session-1");
+    expect(body.input).not.toContain("historical answer");
+    expect(body.max_output_tokens).toBe(2400);
+    expect(body).not.toHaveProperty("reasoning");
+  });
+  it("leaves room for GPT-5 mini's structured summary without spending the cap on reasoning", () => {
+    expect(buildOpenAiResponsesBody({ session: { context: { summary: validSummary } } }, "gpt-5-mini").reasoning).toEqual({ effort: "minimal" });
+    expect(() => summaryPromptPayload({ session: { context: { summary: null } } })).toThrow(/Summary/);
   });
 
   it("extracts structured text from both Responses API representations", () => {
@@ -116,7 +125,7 @@ describe("session summary worker core", () => {
     expect(reconciled).toMatchObject({
       overallScore: fallback.overallScore,
       headline: generated.headline,
-      narrative: generated.narrative,
+      narrative: fallback.narrative,
       completedAllPhases: fallback.completedAllPhases,
       strengths: fallback.strengths,
       weaknesses: fallback.weaknesses,
@@ -125,6 +134,7 @@ describe("session summary worker core", () => {
     expect(reconciled.strengths).not.toBe(fallback.strengths);
     expect(reconciled.weaknesses).not.toBe(fallback.weaknesses);
     expect(reconciled.nextSteps).not.toBe(fallback.nextSteps);
+    expect(reconcileGeneratedSummary(generated, { ...fallback, completedAllPhases: true }).narrative).toBe(generated.narrative);
   });
 
   it("preserves supported-phase metadata and the deterministic caveat when AI claims unqualified mastery", () => {
@@ -146,6 +156,10 @@ describe("session summary worker core", () => {
     expect(reconciled.narrative).toBe(fallback.narrative);
     expect(reconciled.narrative).not.toContain("independently mastered");
     expect(reconciled.completedAllPhases).toBe(fallback.completedAllPhases);
+  });
+  it("keeps an incomplete session's completion caveat even without supported phases", () => {
+    const generated = { ...validSummary, narrative: "You completed all phases independently." };
+    expect(reconcileGeneratedSummary(generated, validSummary).narrative).toBe(validSummary.narrative);
   });
 
   it("aborts a provider call at its deadline", async () => {
