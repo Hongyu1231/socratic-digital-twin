@@ -25,6 +25,22 @@ export function phaseQuestionSource(phase: CasePhase, target?: RubricCriterion):
       : phaseCriteria(phase).flatMap((point) => [point.text, point.revealText ?? ""]))].join(" ");
 }
 
+const mechanicalTopics = [
+  /\bbond(?:ing|ed)?\b/i, /\b(?:tube|bracket)s?\b/i, /\bsprings?\b/i,
+  /\barchwires?\b/i, /\b(?:miniscrews?|TADs?)\b/i, /\bcantilevers?\b/i,
+  /\bpiggyback\b/i,
+];
+
+/** A tooth-position/space question must not silently become an appliance or
+ * bonding-sequence task. Check the target itself, rather than broad faculty
+ * notes which may mention the mechanics of later treatment. */
+export function hasOffTargetMechanics(question: string, target: RubricCriterion): boolean {
+  const source = `${target.text} ${target.revealText ?? ""}`;
+  if (mechanicalTopics.some((topic) => topic.test(question) && !topic.test(source))) return true;
+  const asksSequence = /\b(?:bond\w*|treat\w*|upright\w*|extract\w*)\b.{0,35}\bfirst\b|\bfirst\b.{0,35}\b(?:bond\w*|treat\w*|upright\w*|extract\w*)\b/i.test(question);
+  return asksSequence && !/\b(?:sequence|sequencing|stages?|order of|first\b.{0,40}\bthen)\b/i.test(source);
+}
+
 const words = (value: string) => new Set(value.toLowerCase().match(/[a-z0-9]+/g)?.filter((word) =>
   word.length > 3 && !new Set(["which", "what", "that", "this", "with", "from", "their", "them", "would", "should", "molar", "molars", "second", "records"]).has(word)) ?? []);
 
@@ -48,8 +64,9 @@ export function groundFollowUpQuestion(input: {
   if (!remaining.length) return null;
   const target = remaining.find((criterion) => criterion.id === targetCriterionId);
   const invalidTarget = Boolean(targetCriterionId) && !target;
-  if (!invalidTarget && !hasUnsupportedTiming(question, phaseQuestionSource(phase, target))) return null;
   const point = target ?? remaining[0];
+  if (!invalidTarget && !hasUnsupportedTiming(question, phaseQuestionSource(phase, point))
+    && !hasOffTargetMechanics(question, point)) return null;
   const replacement = targetedAuthoredQuestion(phase, point, askedQuestions)
     ?? "Which part of the supplied records would help you check the remaining uncertainty?";
   return { question: replacement, targetCriterionId: point.id };

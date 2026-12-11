@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CasePhase, PhaseTutorProgress } from "@/lib/domain";
 import molarContent from "@/content/second-molars/case-1.json";
-import { groundFollowUpQuestion, hasUnsupportedTiming, targetedAuthoredQuestion } from "@/lib/tutor/question-grounding";
+import { groundFollowUpQuestion, hasOffTargetMechanics, hasUnsupportedTiming, targetedAuthoredQuestion } from "@/lib/tutor/question-grounding";
 
 const phase = { ...molarContent.phases[1], id: "p2", caseId: "test", order: 2 } as CasePhase;
 const progress: PhaseTutorProgress = {
@@ -22,6 +22,12 @@ describe("grounded current-phase questions", () => {
       question: "How would you describe the roots?", targetCriterionId: "sm1-2.3", askedQuestions: [] });
     expect(result?.targetCriterionId).toBe("sm1-2.5");
     expect(result?.question).toContain("space");
+  });
+  it("rejects mechanics drift even when the model tags a valid missing criterion", () => {
+    expect(groundFollowUpQuestion({ phase, progress, question: "Which molar would you bond first?",
+      targetCriterionId: "sm1-2.5", askedQuestions: [] })?.question).toContain("space");
+    expect(hasOffTargetMechanics("What would you check before bonding?", { id: "exposure", text: "Assesses exposed crown surface for bonding" })).toBe(false);
+    expect(hasOffTargetMechanics("Which molar would you bond first?", { id: "exposure", text: "Assesses exposed crown surface for bonding" })).toBe(true);
   });
   it("preserves a grounded question and grade-independent evidence", () => {
     expect(groundFollowUpQuestion({ phase, progress, question: "What lies behind the second molars?",

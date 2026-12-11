@@ -10,7 +10,7 @@ import { getConfiguredTutorProvider, requireTutorProviderCredentials } from "@/l
 import { tutorProviderTimeout } from "@/lib/tutor/request-budget";
 import { hasAskedQuestion } from "@/lib/tutor/questions";
 import { logProviderFailure, safeProviderLogLabel } from "@/lib/tutor/provider-errors";
-import { hasUnsupportedTiming, phaseQuestionSource } from "@/lib/tutor/question-grounding";
+import { hasOffTargetMechanics, hasUnsupportedTiming, phaseQuestionSource } from "@/lib/tutor/question-grounding";
 
 export type TutorSupportInput = Omit<TutorEvaluateInput, "answer" | "attempt" | "support"> & {
   answer?: string;
@@ -61,6 +61,7 @@ function inspectTutorSupportOutput(raw: unknown, input: TutorSupportInput): { co
   if (/\b(?:rubric|criteria|criterion|phase goal)\b|review point\s*:|suppose a colleague/i.test(content)) return { content: null, rejection: "internal_wording" };
   if (content.includes(input.support.targetCriterion.id)) return { content: null, rejection: "criterion_id" };
   if (hasUnsupportedTiming(content, phaseQuestionSource(input.phase, input.support.targetCriterion))) return { content: null, rejection: "unsupported_timing" };
+  if (hasOffTargetMechanics(content, input.support.targetCriterion)) return { content: null, rejection: "off_target_mechanics" };
   const goal = input.phase.goal.trim().toLowerCase();
   if (goal.length >= 12 && content.toLowerCase().includes(goal)) return { content: null, rejection: "phase_goal" };
   const earlierTutorContent = [
@@ -138,7 +139,7 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
       if (content) return { content, source: provider };
       // A long but otherwise valid response gets one bounded rewrite. Never
       // truncate clinical wording or accept other rejected content.
-      if (rejection !== "word_limit" && rejection !== "unsupported_timing") return null;
+      if (rejection !== "word_limit" && rejection !== "unsupported_timing" && rejection !== "off_target_mechanics") return null;
     }
     return null;
   } catch (error) {

@@ -134,6 +134,9 @@ describe("ungraded support generation", () => {
       ...input, recentDialogue: [{ sender: "ai", content }],
     })).toBeNull();
   });
+  it("rejects an off-target treatment prescription even with the correct target ID", () => {
+    expect(validateTutorSupportOutput({ ...valid, content: "One plan is to bond a tube now. Which molar would you bond first?" }, input)).toBeNull();
+  });
   it("rewrites an invented interval once rather than publishing it", async () => {
     parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: {
       ...valid, content: "One plan is to bond now and reassess in 3 months. What might this miss?",
