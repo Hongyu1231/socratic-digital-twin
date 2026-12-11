@@ -19,6 +19,25 @@ const answers = [
 ];
 
 live("real-model current-phase grounding", () => {
+  it("keeps the live canine orientation answer out of level-1 Help", async () => {
+    const current: CasePhase = {
+      ...phase(1), title: "Localise the problem", goal: "Use the supplied CBCT to separate tooth location from orientation.",
+      rubric: [{ id: "canine-orientation", text: "Distinguishes location from orientation: the crown's buccal surface faces buccally.",
+        revealText: "The crown's buccal surface faces buccally." }],
+      exampleQuestions: ["Which direction does the buccal surface of the crown face?"],
+      tutorGuidance: ["The supplied CBCT confirms a palatal position but a buccally facing crown."],
+    };
+    for (let replay = 0; replay < 3; replay += 1) {
+      const help = await generateTutorSupport({ phase: current, state: state(2),
+        answer: "The supplied CBCT confirms a palatal, mid-alveolar location. I am unsure about orientation.",
+        currentQuestion: "Which way does the crown's buccal surface face?", support: { level: 1, targetCriterion: phaseCriteria(current)[0] },
+        timeoutMs: 30_000 });
+      console.info(JSON.stringify({ replay, help: help?.content, source: help?.source }));
+      expect(help?.source).toBe("openai");
+      expect(help?.content).not.toMatch(/fac(?:es?|ing)\s+buccally|buccally\s+fac/i);
+      expect(help?.content).toMatch(/\?$/);
+    }
+  }, 100_000);
   it.each(models)("keeps %s on the missing source point despite prior timetable/mechanics drift", async (model) => {
     const tutor = new OpenAITutor(process.env.OPENAI_API_KEY!, model);
     for (const index of [0, 1]) {
