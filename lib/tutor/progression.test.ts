@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { CasePhase, PhaseTutorProgress, TutorEvaluationResult } from "@/lib/domain";
 import { normalizeCriterionTags, phaseCriteria } from "@/lib/tutor/criteria";
-import { avoidRepeatedQuestion, progressPhase, SUPPORT_FALLBACK_QUESTION, SupportFallbackUnavailableError, supportQuestion, supportTarget } from "@/lib/tutor/progression";
+import { avoidRepeatedQuestion, progressPhase, requestHelpProgress, SUPPORT_FALLBACK_QUESTION, SupportFallbackUnavailableError, supportQuestion, supportTarget } from "@/lib/tutor/progression";
 
 const phase = (overrides: Partial<CasePhase> = {}): CasePhase => ({
   id: "phase-1",
@@ -241,6 +241,25 @@ describe("phase progression", () => {
     expect(result.complete).toBe(true);
     expect(result.state.completedWithSupport).toBe(false);
   });
+
+  it("keeps explicit level-one Help attribution when the same phase later completes", () => {
+    const help = requestHelpProgress(undefined);
+    expect(help.eligible).toBe(true);
+    expect(help.state.supportLevel).toBe(1);
+    expect(help.state.completedWithSupport).toBe(false);
+
+    const result = progressPhase(
+      phase(),
+      help.state,
+      evaluation({ classification: "partial", criteriaMet: ["observation", "evidence"] }),
+      1,
+      false,
+    );
+
+    expect(result.complete).toBe(true);
+    expect(result.state.completed).toBe(true);
+    expect(result.state.completedWithSupport).toBe(true);
+  });
 });
 
 describe("accepted extras never gate or prolong required reasoning", () => {
@@ -298,7 +317,7 @@ describe("support and repeated-question safeguards", () => {
       supportQuestion(empty, progress({ supportLevel: 2 })),
       avoidRepeatedQuestion("What do you notice?", ["What do you notice?", "Which record supports that observation?"], phase(), 3),
     ];
-    expect(fallbacks[0]).toBe(SUPPORT_FALLBACK_QUESTION);
+    expect(fallbacks[0]).toBe("Have another look at the supplied records. Which record supports that observation?");
     expect(fallbacks[2]).toBe(SUPPORT_FALLBACK_QUESTION);
     expect(fallbacks[3]).toBe(SUPPORT_FALLBACK_QUESTION);
     for (const text of fallbacks) {

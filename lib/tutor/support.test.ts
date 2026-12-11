@@ -36,6 +36,7 @@ describe("ungraded support generation", () => {
     expect(Object.keys(request.text.format.schema.properties)).toEqual(["targetCriterionId", "supportLevel", "content"]);
     expect(request.instructions).toContain("Do not classify or score");
     expect(JSON.parse(request.input).studentAnswer).toBeNull();
+    expect(JSON.parse(request.input).phase).toMatchObject({ goal: input.phase.goal, tutorGuidance: input.phase.tutorGuidance ?? [] });
   });
   it("does not call any provider in deterministic mode", async () => {
     vi.stubEnv("TUTOR_PROVIDER", "deterministic");
@@ -124,8 +125,25 @@ describe("ungraded support generation", () => {
       .mockResolvedValueOnce({ status: "completed", output_parsed: valid });
     expect(await generateTutorSupport(input)).toMatchObject({ content: valid.content, source: "openai" });
     expect(parseMock).toHaveBeenCalledTimes(2);
-    expect(parseMock.mock.calls[1][0].instructions).toContain("previous response exceeded the word limit");
+    expect(parseMock.mock.calls[1][0].instructions).toContain("previous rejected turn");
     expect(parseMock.mock.calls[1][1].timeout).toBeLessThanOrEqual(parseMock.mock.calls[0][1].timeout);
+  });
+  it("rejects an invented exact review interval even when it occurred in old dialogue", () => {
+    const content = "One plan is to bond now and reassess in 3 months. What might this miss?";
+    expect(validateTutorSupportOutput({ ...valid, content }, {
+      ...input, recentDialogue: [{ sender: "ai", content }],
+    })).toBeNull();
+  });
+  it("rejects an off-target treatment prescription even with the correct target ID", () => {
+    expect(validateTutorSupportOutput({ ...valid, content: "One plan is to bond a tube now. Which molar would you bond first?" }, input)).toBeNull();
+  });
+  it("rewrites an invented interval once rather than publishing it", async () => {
+    parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: {
+      ...valid, content: "One plan is to bond now and reassess in 3 months. What might this miss?",
+    } }).mockResolvedValueOnce({ status: "completed", output_parsed: valid });
+    expect(await generateTutorSupport(input)).toMatchObject({ content: valid.content });
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    expect(parseMock.mock.calls[1][0].instructions).toContain("no unsupported exact interval");
   });
   it("limits a level 1 plan to 40 words and a level 2 reveal to 60 words", () => {
     expect(validateTutorSupportOutput({ ...valid, content: words(40) }, input)).toBe(words(40));

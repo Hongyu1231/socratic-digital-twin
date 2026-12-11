@@ -113,6 +113,112 @@ describe("learner evidence reconciliation", () => {
     expect(unresolved.phaseEvidence?.["6"].completed).toBe(false);
   });
 
+  it("resolves only criterion-linked gaps evidenced by the learner after support", () => {
+    const initial = { ...state, strengths: [], weaknesses: [], previousErrors: [], phaseEvidence: {} };
+    const first = mergeLearnerEvidence(initial, {
+      addStrengths: [],
+      addWeaknesses: ["Needs to explain how monitoring would change the plan", "Needs to name the fallback if monitoring fails"],
+      addErrors: ["Skipped the monitoring checkpoint"],
+      masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 6,
+      phaseComplete: false,
+      metCriterionIds: [],
+      criterionLinks: {
+        weaknesses: {
+          "Needs to explain how monitoring would change the plan": ["monitoring"],
+          "Needs to name the fallback if monitoring fails": ["fallback"],
+        },
+        previousErrors: { "Skipped the monitoring checkpoint": ["monitoring"] },
+      },
+    });
+
+    const resolved = mergeLearnerEvidence({ ...initial, ...first }, {
+      addStrengths: ["Names the monitoring checkpoint and what fallback would follow."],
+      addWeaknesses: [], addErrors: [], masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 6,
+      phaseComplete: false,
+      phaseCriteriaComplete: false,
+      metCriterionIds: ["monitoring"],
+      criterionLinks: { strengths: { "Names the monitoring checkpoint and what fallback would follow.": ["monitoring"] } },
+    });
+
+    expect(resolved.weaknesses).toEqual(["Phase 6: Needs to name the fallback if monitoring fails"]);
+    expect(resolved.previousErrors).toEqual([]);
+    expect(resolved.strengths).toContain("Phase 6: Names the monitoring checkpoint and what fallback would follow.");
+    expect(resolved.phaseEvidence?.["6"]).toMatchObject({ completed: false });
+    expect((resolved.phaseEvidence?.["6"] as unknown as { criterionLinks?: unknown })?.criterionLinks).toBeDefined();
+  });
+
+  it("clears all phase-scoped gaps once every criterion is authoritatively met", () => {
+    const initial = { ...state, strengths: [], weaknesses: ["Unscoped historical uncertainty"], previousErrors: [], phaseEvidence: {} };
+    const first = mergeLearnerEvidence(initial, {
+      addStrengths: [], addWeaknesses: ["Needs to explain the monitoring checkpoint"],
+      addErrors: ["Skipped the monitoring checkpoint"], masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 6, phaseComplete: false, phaseCriteriaComplete: false, metCriterionIds: [],
+    });
+
+    const completed = mergeLearnerEvidence({ ...initial, ...first }, {
+      addStrengths: ["Explains the monitoring checkpoint and fallback plan"], addWeaknesses: [], addErrors: [], masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 6,
+      phaseComplete: false,
+      phaseCriteriaComplete: true,
+      metCriterionIds: ["monitoring", "fallback"],
+    });
+
+    expect(completed.weaknesses).toEqual(["Unscoped historical uncertainty"]);
+    expect(completed.previousErrors).toEqual([]);
+    expect(completed.phaseEvidence?.["6"]).toMatchObject({ completed: true, weaknesses: [], previousErrors: [] });
+  });
+
+  it("does not treat a reveal or phase exit as criterion evidence", () => {
+    const initial = { ...state, strengths: [], weaknesses: [], previousErrors: [], phaseEvidence: {} };
+    const first = mergeLearnerEvidence(initial, {
+      addStrengths: [], addWeaknesses: ["Needs to explain the management consequence"], addErrors: [], masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 3,
+      phaseComplete: false,
+      metCriterionIds: [],
+      criterionLinks: { weaknesses: { "Needs to explain the management consequence": ["consequence"] } },
+    });
+
+    const afterReveal = mergeLearnerEvidence({ ...initial, ...first }, {
+      addStrengths: [], addWeaknesses: [], addErrors: [], masteryDelta: 0,
+    }, "partial", {
+      phaseOrder: 3,
+      phaseComplete: false,
+      phaseCriteriaComplete: false,
+      metCriterionIds: [],
+    });
+    expect(afterReveal.weaknesses).toEqual(["Phase 3: Needs to explain the management consequence"]);
+    expect(afterReveal.phaseEvidence?.["3"]?.completed).toBe(false);
+  });
+
+  it("deduplicates near-identical gaps without collapsing different phase provenance", () => {
+    const first = mergeLearnerEvidence({ ...state, strengths: [], weaknesses: [], previousErrors: [], phaseEvidence: {} }, {
+      addStrengths: [],
+      addWeaknesses: ["Needs to explain the adjacent root risk"],
+      addErrors: [], masteryDelta: 0,
+    }, "wrong", { phaseOrder: 1, phaseComplete: false });
+    const second = mergeLearnerEvidence({ ...state, ...first }, {
+      addStrengths: [],
+      addWeaknesses: ["Should explain risk to the adjacent root"],
+      addErrors: [], masteryDelta: 0,
+    }, "wrong", { phaseOrder: 1, phaseComplete: false });
+    expect(second.weaknesses).toEqual(["Phase 1: Should explain risk to the adjacent root"]);
+
+    const third = mergeLearnerEvidence({ ...state, ...second }, {
+      addStrengths: [], addWeaknesses: ["Needs to explain the adjacent root risk"], addErrors: [], masteryDelta: 0,
+    }, "wrong", { phaseOrder: 2, phaseComplete: false });
+    expect(third.weaknesses).toEqual(expect.arrayContaining([
+      "Phase 1: Should explain risk to the adjacent root",
+      "Phase 2: Needs to explain the adjacent root risk",
+    ]));
+  });
+
   it("does not accept phaseComplete as resolution for a partial answer", () => {
     const result = mergeLearnerEvidence({ ...state, phaseEvidence: {} }, {
       addStrengths: [], addWeaknesses: ["Explain the supporting evidence"], addErrors: [], masteryDelta: 0,

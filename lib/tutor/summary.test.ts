@@ -57,4 +57,23 @@ describe("buildSessionSummary", () => {
     expect(summary.narrative).toContain("You ended the session before finishing all the phases.");
     expect(summary.narrative).not.toContain("was completed with help from the tutor");
   });
+
+  it("deduplicates near-identical reasoning gaps before the display cap", () => {
+    const summary = buildSessionSummary([], learnerState({
+      weaknesses: [
+        "Phase 1: Needs to explain the adjacent root risk",
+        "Phase 1: Should explain risk to the adjacent root",
+        "Phase 2: Needs to justify the monitoring checkpoint",
+        "Phase 3: Needs to name the fallback plan",
+        "Phase 4: Needs to explain the patient concern",
+      ],
+    }), false);
+
+    expect(summary.weaknesses).toEqual([
+      "Phase 1: Should explain risk to the adjacent root",
+      "Phase 2: Needs to justify the monitoring checkpoint",
+      "Phase 3: Needs to name the fallback plan",
+      "Phase 4: Needs to explain the patient concern",
+    ]);
+  });
 });

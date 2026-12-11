@@ -11,8 +11,9 @@ import { selectTutorMove } from "@/lib/tutor/question-planner";
 import { mergeLearnerEvidence } from "@/lib/tutor/learner-model";
 import { buildStudentVisibleTutorReply, EXPLICIT_CORRECTION_CONFIDENCE, shouldExplicitlyCorrect } from "@/lib/tutor/correction-policy";
 import { getTeachingContextWithTrace, getTeachingContextWithTraceAsync } from "@/lib/materials/retrieval";
-import { normalizeCriterionTags, phaseCriteria } from "@/lib/tutor/criteria";
+import { criterionIds, normalizeCriterionTags, phaseCriteria } from "@/lib/tutor/criteria";
 import { avoidRepeatedQuestion, progressPhase, requestHelpProgress, supportQuestion, supportTarget } from "@/lib/tutor/progression";
+import { groundFollowUpQuestion } from "@/lib/tutor/question-grounding";
 import { remainingTutorRequestMs, startTutorRequestBudget } from "@/lib/tutor/request-budget";
 import { stepUpAcknowledgement, supportedPhaseAcknowledgement } from "@/lib/tutor/acknowledgement";
 import { hasAskedQuestion, normalizeQuestion, questionTexts } from "@/lib/tutor/questions";
@@ -423,12 +424,20 @@ async function performStudentAnswer(
   const memoryPatch = tutorMove?.recordError
     ? { ...result.memoryPatch, addErrors: [...result.memoryPatch.addErrors, tutorMove.recordError] }
     : result.memoryPatch;
+  const gapTarget = result.targetCriterionId && phaseCriteria(phase).some((criterion) => criterion.id === result.targetCriterionId)
+    && !progress?.state.criteriaMet.includes(result.targetCriterionId) ? result.targetCriterionId : undefined;
   const evidence = isReflectionAnswer ? bundle.session.state : mergeLearnerEvidence(bundle.session.state, memoryPatch, result.classification, {
     phaseOrder: phase.order,
     phaseComplete: phaseComplete && !supported,
     phaseCriteriaComplete: progress
       ? phaseCriteria(phase).every((criterion) => progress.state.criteriaMet.includes(criterion.id))
       : false,
+    ...(!phase.rubric.every((criterion) => typeof criterion === "string")
+      ? { metCriterionIds: criterionIds(result.criteriaMet) } : {}),
+    ...(gapTarget ? { criterionLinks: {
+      weaknesses: Object.fromEntries(memoryPatch.addWeaknesses.map((text) => [text, [gapTarget]])),
+      previousErrors: Object.fromEntries(result.memoryPatch.addErrors.map((text) => [text, [gapTarget]])),
+    } } : {}),
   });
   const appliedStrategy = tutorMove?.strategy ?? result.strategy;
 
@@ -527,6 +536,10 @@ async function performStudentAnswer(
     ? enforceEndPositionFirst({ phase, progress: progress.state, answer: content, proposedQuestion, askedQuestions })
     : null;
   if (endPositionQuestion) proposedQuestion = endPositionQuestion.question;
+  const groundedQuestion = !phaseComplete && !isReflectionAnswer && progress && !progress.escalated && !tutorMove && !endPositionQuestion
+    ? groundFollowUpQuestion({ phase, progress: progress.state, question: proposedQuestion,
+      targetCriterionId: result.targetCriterionId, askedQuestions }) : null;
+  if (groundedQuestion) proposedQuestion = groundedQuestion.question;
   // Compare the actual question, including when it is scripted.
   const baseQuestion = sessionComplete || progress?.escalated ? proposedQuestion
     : avoidRepeatedQuestion(proposedQuestion, askedQuestions, phaseComplete ? nextPhaseRecord : phase, attempt);
@@ -535,6 +548,7 @@ async function performStudentAnswer(
   if (phaseComplete || isReflectionAnswer || baseQuestion !== proposedQuestion || blockedPrematureReflection || (explicitCorrection && !progress?.escalated)) evaluation.targetCriterionId = undefined;
   else if (progress?.escalated) evaluation.targetCriterionId = progress.state.supportLevel === 2 || supportReply ? target?.id : undefined;
   else if (endPositionQuestion && !explicitCorrection) evaluation.targetCriterionId = endPositionQuestion.targetCriterionId;
+  else if (groundedQuestion && !explicitCorrection) evaluation.targetCriterionId = groundedQuestion.targetCriterionId;
   // Correction is independent of scaffolding: escalating must not suppress
   // the promised explicit verdict on a repeated high-confidence wrong answer.
   const nextQuestion = sessionComplete ? baseQuestion : buildStudentVisibleTutorReply(

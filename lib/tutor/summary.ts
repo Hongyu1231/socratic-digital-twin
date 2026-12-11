@@ -3,7 +3,7 @@ import { calculateScore } from "@/lib/domain";
 import { removeSummaryContradictions } from "@/lib/tutor/learner-model";
 
 function unique(values: string[]) {
-  return [...new Set(values)].slice(0, 4);
+  return [...new Set(values)];
 }
 
 export function buildSessionSummary(
@@ -16,8 +16,10 @@ export function buildSessionSummary(
     unique(state.strengths),
     unique([...state.weaknesses, ...state.previousErrors]),
   );
-  const strengths = reconciled.strengths;
-  const weaknesses = reconciled.weaknesses;
+  // Reconcile and concept-dedupe before applying the display cap; otherwise
+  // two near-identical early gaps can crowd out a later distinct gap.
+  const strengths = reconciled.strengths.slice(0, 4);
+  const weaknesses = reconciled.weaknesses.slice(0, 4);
   const supportedPhases = Object.entries(state.phaseProgress ?? {})
     // Help marks the reveal as supported before the application answer is
     // submitted. An early stop must not describe that unfinished phase as

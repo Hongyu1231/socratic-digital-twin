@@ -1,6 +1,7 @@
 import type { CasePhase, Classification, PhaseTutorProgress, TutorEvaluationResult } from "@/lib/domain";
 import { criterionIds, phaseCriteria } from "@/lib/tutor/criteria";
 import { hasAskedQuestion } from "@/lib/tutor/questions";
+import { targetedAuthoredQuestion } from "@/lib/tutor/question-grounding";
 
 const rank: Record<Classification, number> = { wrong: 0, vague: 1, partial: 2, correct: 3 };
 
@@ -34,7 +35,21 @@ export function progressPhase(phase: CasePhase, previous: PhaseTutorProgress | u
     return { state: { ...state, awaitingApplication: false, completed: true, completedWithSupport: true }, complete: true, escalated: false };
   }
   if (criteria.length > 0 && met.size === criteria.length && !blocked) {
-    return { state: { ...state, completed: true }, complete: true, escalated: false };
+    // A Help step is ungraded, but it is still part of the learner's route
+    // through this phase.  Preserve that provenance when the learner later
+    // supplies the final required criterion.  This covers both an explicit
+    // level-1 Help request and an automatic step-up that has already shown a
+    // support question; supportLevel is scoped to this phase, so it cannot
+    // leak attribution from an earlier phase.
+    return {
+      state: {
+        ...state,
+        completed: true,
+        completedWithSupport: before.completedWithSupport || state.supportLevel > 0,
+      },
+      complete: true,
+      escalated: false,
+    };
   }
   const oldLevel = state.supportLevel;
   // Five evaluated answers is the global pre-reveal ceiling.  A phase may
@@ -101,6 +116,10 @@ export function supportQuestion(phase: CasePhase, progress: PhaseTutorProgress, 
     if (!content || content.split(/\s+/).length > 60) throw new SupportFallbackUnavailableError();
     return content;
   }
+  // When the provider cannot write a grounded hypothetical, a source-authored
+  // prompt about this missing point is safer than an invented treatment plan.
+  const targeted = criterion ? targetedAuthoredQuestion(phase, criterion, askedQuestions) : undefined;
+  if (targeted && targeted.split(/\s+/).length <= 30) return `Have another look at the supplied records. ${targeted}`;
   const content = [SUPPORT_FALLBACK_QUESTION,
     "One possible plan is to decide before resolving an important uncertainty. Which assumption in that plan would you check?",
     "One possible plan is to choose an option before weighing alternatives. What other option would you consider?",
