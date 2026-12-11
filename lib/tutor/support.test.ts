@@ -36,7 +36,8 @@ describe("ungraded support generation", () => {
     expect(Object.keys(request.text.format.schema.properties)).toEqual(["targetCriterionId", "supportLevel", "content"]);
     expect(request.instructions).toContain("Do not classify or score");
     expect(JSON.parse(request.input).studentAnswer).toBeNull();
-    expect(JSON.parse(request.input).phase).toMatchObject({ goal: input.phase.goal, tutorGuidance: input.phase.tutorGuidance ?? [] });
+    expect(JSON.parse(request.input).phase).toMatchObject({ goal: input.phase.goal });
+    expect(JSON.parse(request.input).support.targetCriterion).not.toHaveProperty("revealText");
   });
   it("does not call any provider in deterministic mode", async () => {
     vi.stubEnv("TUTOR_PROVIDER", "deterministic");
@@ -118,7 +119,7 @@ describe("ungraded support generation", () => {
       recentDialogue: [],
     })).toBe(content);
   });
-  const words = (count: number) => `${Array.from({ length: count - 4 }, () => "word").join(" ")}. What would you do?`;
+  const words = (count: number) => `One plan is ${Array.from({ length: count - 7 }, () => "word").join(" ")}. What would you do?`;
   const level2 = { ...input, support: { ...input.support, level: 2 as const } };
   it("rewrites an overlong Help response once inside the original request budget", async () => {
     parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: { ...valid, content: words(41) } })
@@ -136,6 +137,19 @@ describe("ungraded support generation", () => {
   });
   it("rejects an off-target treatment prescription even with the correct target ID", () => {
     expect(validateTutorSupportOutput({ ...valid, content: "One plan is to bond a tube now. Which molar would you bond first?" }, input)).toBeNull();
+  });
+  it("rejects the live premature answer before a level-1 checking approach", () => {
+    const orientation = { ...input, support: { level: 1 as const, targetCriterion: {
+      id: "orientation", text: "Distinguishes location from orientation", revealText: "The crown's buccal surface faces buccally.",
+    } } };
+    const liveContent = "The CBCT shows the crown's buccal surface facing buccally. One simple check is to re-orient the slices; what would you look for to judge rotation?";
+    expect(validateTutorSupportOutput({ ...valid, targetCriterionId: "orientation", content: liveContent }, orientation)).toBeNull();
+    expect(validateTutorSupportOutput({ ...valid, targetCriterionId: "orientation", content: "One interpretation is that the crown's buccal surface faces buccally. How would you check?" }, orientation)).toBeNull();
+    const hint = "One approach is to inspect the crown from another view. Which direction does its buccal surface face?";
+    expect(validateTutorSupportOutput({ ...valid, targetCriterionId: "orientation", content: hint }, orientation)).toBe(hint);
+    expect(validateTutorSupportOutput({ ...valid, targetCriterionId: "orientation", supportLevel: 2,
+      content: "The crown's buccal surface faces buccally. What does that tell you about rotation?" },
+    { ...orientation, support: { ...orientation.support, level: 2 } })).not.toBeNull();
   });
   it("rewrites an invented interval once rather than publishing it", async () => {
     parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: {

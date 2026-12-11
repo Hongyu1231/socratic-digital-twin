@@ -10,7 +10,7 @@ import { getConfiguredTutorProvider, requireTutorProviderCredentials } from "@/l
 import { tutorProviderTimeout } from "@/lib/tutor/request-budget";
 import { hasAskedQuestion } from "@/lib/tutor/questions";
 import { logProviderFailure, safeProviderLogLabel } from "@/lib/tutor/provider-errors";
-import { hasOffTargetMechanics, hasUnsupportedTiming, phaseQuestionSource } from "@/lib/tutor/question-grounding";
+import { hasOffTargetMechanics, hasUnsupportedTiming, phaseQuestionSource, targetedAuthoredQuestion } from "@/lib/tutor/question-grounding";
 
 export type TutorSupportInput = Omit<TutorEvaluateInput, "answer" | "attempt" | "support"> & {
   answer?: string;
@@ -38,6 +38,8 @@ export const TUTOR_SUPPORT_INSTRUCTIONS = [
   "Say 'features of the malocclusion' rather than 'bite findings'. Avoid report-style wording such as 'you weighed', 'placed X against Y' and 'what evidence would support'. Prefer natural language such as 'you've thought about', 'have another look at' and 'why might you'.",
   "At level 1, write at most 40 words in total. Put one hypothetical plan or interpretation to the learner in a sentence or two, then ask one plain question about it. Do not supply the correct answer or assert that the hypothetical is a fact about this patient.",
   "The hypothetical must be a neutral way to assess the target, not a specific treatment prescription or the missing answer disguised as a plan. In an observation or characterisation phase, it can suggest overlooking part of the records and ask what to check there. Do not name the finding the resident is meant to discover, give a timetable, or ask whether the learner agrees with the answer.",
+  "At level 1, start directly with 'One approach', 'One plan', 'One interpretation' or 'Imagine'. Omit an acknowledgement or factual preamble: the previous tutor turn already acknowledged the learner. Describe a way of checking the record, never the record's answer. The supplied target may be a faculty-authored prompt; use its subject without answering it. Do not state the tooth's location, orientation, prognosis or other missing finding before the resident has supplied it.",
+  "Use only the record types listed in caseContext.attachments or explicitly named in the current prompt. If no record types are listed, say 'the supplied records' without inventing a view, scan or investigation. Do not add a new imaging procedure to a simple observation task.",
   "Never present the learner's incorrect claim as the suggested hypothetical or plan, even when asking the learner to examine it. Choose a different neutral approach that does not repeat or endorse the claim.",
   "A good level 1 turn looks like this: \"One plan is to start treatment from a single X-ray view. What might that plan miss?\" It shows the style only. Write your own plan about the supplied target.",
   "At level 2, write at most 60 words in total. Say the finding in targetCriterion.revealText, or its text if no revealText is supplied, in plain words, then ask one plain question about using it. Do not add any finding or treatment constraint beyond the supplied point.",
@@ -46,6 +48,20 @@ export const TUTOR_SUPPORT_INSTRUCTIONS = [
 ].join(" ");
 
 export const SUPPORT_MAX_WORDS = { 1: 40, 2: 60 } as const;
+
+const factWords = (text: string) => new Set(text.toLowerCase().replace(/[’']s\b/g, "")
+  .replace(/\bfac(?:e[sd]?|ing)\b/g, "face").match(/[a-z0-9]+/g)?.filter((word) =>
+    word.length > 2 && !["the", "and", "for", "with", "from", "that", "this", "its", "are", "has", "have", "there", "can"].includes(word)) ?? []);
+
+function revealsTargetAtLevelOne(content: string, input: TutorSupportInput): boolean {
+  if (!/^(?:One(?: possible| simple)? (?:approach|plan|interpretation|option)\b|Imagine\b)/i.test(content)) return true;
+  const questionStart = content.search(/\b(?:what|which|how|why|where|when|who)\b[^.!?]*[?？]\s*$/i);
+  const contentWords = factWords(questionStart >= 0 ? content.slice(0, questionStart) : content);
+  return (input.support.targetCriterion.revealText ?? "").split(/[.!?]/).some((sentence) => {
+    const sourceWords = [...factWords(sentence)];
+    return sourceWords.length >= 3 && sourceWords.filter((word) => contentWords.has(word)).length / sourceWords.length >= 0.8;
+  });
+}
 
 export function validateTutorSupportOutput(raw: unknown, input: TutorSupportInput): string | null {
   return inspectTutorSupportOutput(raw, input).content;
@@ -62,6 +78,7 @@ function inspectTutorSupportOutput(raw: unknown, input: TutorSupportInput): { co
   if (content.includes(input.support.targetCriterion.id)) return { content: null, rejection: "criterion_id" };
   if (hasUnsupportedTiming(content, phaseQuestionSource(input.phase, input.support.targetCriterion))) return { content: null, rejection: "unsupported_timing" };
   if (hasOffTargetMechanics(content, input.support.targetCriterion)) return { content: null, rejection: "off_target_mechanics" };
+  if (supportLevel === 1 && revealsTargetAtLevelOne(content, input)) return { content: null, rejection: "premature_reveal" };
   const goal = input.phase.goal.trim().toLowerCase();
   if (goal.length >= 12 && content.toLowerCase().includes(goal)) return { content: null, rejection: "phase_goal" };
   const earlierTutorContent = [
@@ -82,10 +99,18 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
   const { apiKey, model } = requireTutorProviderCredentials(provider);
   const timeout = tutorProviderTimeout(input.timeoutMs);
   const deadline = Date.now() + timeout;
+  const hintOnly = input.support.level === 1;
+  const authoredHint = hintOnly ? targetedAuthoredQuestion(input.phase, input.support.targetCriterion) : undefined;
   const quotedInput = JSON.stringify({
-    support: input.support,
-    phase: { title: input.phase.title, goal: input.phase.goal, tutorGuidance: input.phase.tutorGuidance ?? [] },
-    caseContext: input.caseContext ?? null,
+    support: hintOnly ? { level: 1, targetCriterion: { id: input.support.targetCriterion.id,
+      text: authoredHint ?? input.support.targetCriterion.text } } : input.support,
+    phase: { title: input.phase.title, goal: input.phase.goal, tutorGuidance: hintOnly
+      ? (input.phase.tutorGuidance ?? []).filter((line) => /^(?:No |Never |The case does not record)/i.test(line))
+      : input.phase.tutorGuidance ?? [] },
+    // A nudge needs the assessment task, not hidden faculty answers. Keep the
+    // full authored reveal/context exclusively in the level-2 generation.
+    caseContext: hintOnly ? input.caseContext && { title: input.caseContext.title, description: input.caseContext.description,
+      attachments: input.caseContext.attachments.map(({ title, kind }) => ({ title, kind })) } : input.caseContext ?? null,
     currentQuestion: input.currentQuestion ?? null,
     recentDialogue: (input.recentDialogue ?? []).slice(-8),
     askedQuestions: input.askedQuestions ?? [],
@@ -96,7 +121,7 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
       const remaining = Math.floor(deadline - Date.now());
       if (remaining < 1_000) return null;
       const instructions = attempt === 0 ? TUTOR_SUPPORT_INSTRUCTIONS
-        : `${TUTOR_SUPPORT_INSTRUCTIONS} Rewrite the previous rejected turn: keep it within the current target, use no unsupported exact interval, and use at most ${input.support.level === 1 ? 30 : 50} words including any acknowledgement and the final question. Preserve the supplied clinical point and do not cut a sentence short.`;
+        : `${TUTOR_SUPPORT_INSTRUCTIONS} Rewrite the previous rejected turn: keep it within the current target, use no unsupported exact interval, and use at most ${input.support.level === 1 ? 30 : 50} words. At level 1 start directly with a neutral checking approach, with no factual preamble or answer to the target. At level 2 preserve the supplied clinical point and do not cut a sentence short.`;
       let raw: unknown;
       if (provider === "openai") {
         const response = await createOpenAIClient(apiKey).responses.parse({
@@ -139,7 +164,7 @@ export async function generateTutorSupport(input: TutorSupportInput): Promise<{ 
       if (content) return { content, source: provider };
       // A long but otherwise valid response gets one bounded rewrite. Never
       // truncate clinical wording or accept other rejected content.
-      if (rejection !== "word_limit" && rejection !== "unsupported_timing" && rejection !== "off_target_mechanics") return null;
+      if (rejection !== "word_limit" && rejection !== "unsupported_timing" && rejection !== "off_target_mechanics" && rejection !== "premature_reveal") return null;
     }
     return null;
   } catch (error) {
