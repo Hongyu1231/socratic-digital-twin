@@ -39,7 +39,7 @@ describe("human tutor prompt contract", () => {
   });
 
   it("uses a conversational clinical tone without praising incorrect or unsupported claims", () => {
-    expect(TUTOR_PROMPT_VERSION).toBe("scripted-v14-clinical-conversation");
+    expect(TUTOR_PROMPT_VERSION).toBe("scripted-v15-phase-grounding");
     expect(TUTOR_INSTRUCTIONS).toContain("like a senior clinician talking to a resident in clinic");
     expect(TUTOR_INSTRUCTIONS).toContain("natural contractions such as 'you've' and 'let's'");
     expect(TUTOR_INSTRUCTIONS).toContain("brief, specific praise for that supported point");

@@ -24,7 +24,7 @@ describe("v2 end-to-end tutor state", () => {
   beforeEach(() => { repository = new InMemoryTutorRepository(); repository.reset(); resetRepositoryForTests(repository); });
   afterEach(() => vi.restoreAllMocks());
 
-  async function start(phaseCount = 2, phaseCeiling = 8, tutorMoves: ClinicalCase["phases"][number]["tutorMoves"] = [], acceptedExtras: ClinicalCase["phases"][number]["acceptedExtras"] = []) {
+  async function start(phaseCount = 2, phaseCeiling = 8, tutorMoves: ClinicalCase["phases"][number]["tutorMoves"] = [], acceptedExtras: ClinicalCase["phases"][number]["acceptedExtras"] = [], extraRubric: ClinicalCase["phases"][number]["rubric"] = []) {
     const clinicalCase: ClinicalCase = {
       id: "", title: "Synthetic progression case", description: "A synthetic case for engine testing only.",
       difficulty: "foundation", status: "draft", learningObjectives: ["Reason using supplied evidence"],
@@ -32,7 +32,7 @@ describe("v2 end-to-end tutor state", () => {
         id: crypto.randomUUID(), caseId: "", order: index + 1, title: `Phase ${index + 1}`,
         goal: "Distinguish observations from assumptions.",
         rubric: [{ id: "private-observation", text: "Identify the supplied finding", revealText: "Separate what is observed from an assumed cause." },
-          { id: "private-evidence", text: "Justify the observation using a record" }],
+          { id: "private-evidence", text: "Justify the observation using a record" }, ...extraRubric],
         starterQuestion: index === 0 ? "Which finding or uncertainty had the greatest influence on your reasoning?" : "How would you assess the next finding?",
         exampleQuestions: ["Which record supports that observation?"], phaseCeiling, tutorMoves, acceptedExtras,
       })),
@@ -67,6 +67,23 @@ describe("v2 end-to-end tutor state", () => {
     expect(JSON.stringify(evaluate.mock.calls[0][0].caseContext)).not.toContain("LOCKED_");
     expect(JSON.stringify(studentView(partial))).not.toContain("private-observation");
     expect(studentCaseView(started.case).attachments).toEqual([]);
+  });
+
+  it("retires an evidenced gap before the whole phase finishes, without losing the remaining point", async () => {
+    vi.spyOn(tutor, "evaluateWithFallback")
+      .mockResolvedValueOnce(result({ criteriaMet: ["private-observation"], targetCriterionId: "private-evidence",
+        memoryPatch: { addErrors: [], addStrengths: [], addWeaknesses: ["Needs to link the finding to a record."], masteryDelta: 0 } }))
+      .mockResolvedValueOnce(result({ criteriaMet: ["private-evidence"], targetCriterionId: "private-uncertainty",
+        memoryPatch: { addErrors: [], addStrengths: ["Explains the supporting record."], addWeaknesses: ["Needs to explain the remaining uncertainty."], masteryDelta: 0 } }));
+    const started = await start(2, 8, [], [], [{ id: "private-uncertainty", text: "Explain the remaining uncertainty" }]);
+    await submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "I can describe the finding.");
+    const current = await submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "This record supports my observation because it shows the relevant feature.");
+    expect(current.session.currentPhase).toBe(1);
+    expect(current.session.state.weaknesses).toEqual(["Phase 1: Needs to explain the remaining uncertainty."]);
+    const reloaded = await repository.getSession(started.session.id);
+    expect(reloaded?.session.state.weaknesses).toEqual(current.session.state.weaknesses);
+    expect(JSON.stringify(studentView(current))).not.toContain("criterionLinks");
+    expect(JSON.stringify(studentView(current))).not.toContain("private-evidence");
   });
 
   it("requests hosted materials for the active case version before its source", async () => {

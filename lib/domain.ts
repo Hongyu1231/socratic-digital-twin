@@ -306,6 +306,8 @@ export interface PhaseLearnerEvidence {
   weaknesses: string[];
   previousErrors: string[];
   completed: boolean;
+  /** Server-side provenance for resolving gaps after later criterion evidence. */
+  criterionLinks?: Partial<Record<"strengths" | "weaknesses" | "previousErrors", Readonly<Record<string, readonly string[]>>>>;
 }
 
 export interface LearnerState {

@@ -21,4 +21,10 @@ describe("phase outcome presentation", () => {
   it("retains a completed supported phase when the learner ends before reflection", () => {
     expect(phaseCompletionLabel(phase, 1, { ...summary, completedAllPhases: false, supportedPhases: [1] })).toBe("Completed with tutor support");
   });
+  it("does not mistake a reveal in the unfinished current phase for completion", () => {
+    const revealed = { ...phase, order: 2, phaseProgress: { criteriaMet: 1, criteriaTotal: 3, completedWithSupport: true } };
+    expect(phaseCompletionLabel(revealed, 2, { ...summary, completedAllPhases: false, supportedPhases: [1] })).toBe("Not completed");
+    expect(phaseCompletionLabel({ ...phase, phaseProgress: { criteriaMet: 1, criteriaTotal: 1, completedWithSupport: false } }, 2,
+      { ...summary, completedAllPhases: false, supportedPhases: [2] })).toBe("Completed independently");
+  });
 });
