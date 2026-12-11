@@ -28,7 +28,9 @@ describe("ungraded support generation", () => {
     parseMock.mockResolvedValue({ status: "completed", output_parsed: valid });
     expect(await generateTutorSupport(input)).toEqual({ content: valid.content, source: "openai" });
     const [request, options] = parseMock.mock.calls[0];
-    expect(options).toEqual({ timeout: 7_000, maxRetries: 0 });
+    expect(options.timeout).toBeGreaterThan(0);
+    expect(options.timeout).toBeLessThanOrEqual(7_000);
+    expect(options.maxRetries).toBe(0);
     expect(request.store).toBe(false);
     expect(request.text.format.name).toBe("tutor_support");
     expect(Object.keys(request.text.format.schema.properties)).toEqual(["targetCriterionId", "supportLevel", "content"]);
@@ -39,6 +41,15 @@ describe("ungraded support generation", () => {
     vi.stubEnv("TUTOR_PROVIDER", "deterministic");
     expect(await generateTutorSupport(input)).toBeNull();
     expect(parseMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves room for short GPT-5 Help output without exhausting its reasoning budget", async () => {
+    vi.stubEnv("OPENAI_MODEL", "gpt-5-mini");
+    parseMock.mockResolvedValue({ status: "completed", output_parsed: valid });
+    expect(await generateTutorSupport(input)).toMatchObject({ source: "openai" });
+    const request = parseMock.mock.calls[0][0];
+    expect(request.reasoning).toEqual({ effort: "minimal" });
+    expect(request.max_output_tokens).toBe(2400);
   });
   it("returns unavailable on request failure without a fake grade", async () => {
     parseMock.mockRejectedValue(new Error("network failure"));
@@ -56,7 +67,8 @@ describe("ungraded support generation", () => {
     vi.stubEnv("TUTOR_PROVIDER", "claude"); vi.stubEnv("ANTHROPIC_API_KEY", "test-key"); vi.stubEnv("CLAUDE_MODEL", "test-model");
     claudeMock.mockResolvedValue({ stop_reason: "end_turn", parsed_output: valid });
     expect(await generateTutorSupport(input)).toMatchObject({ source: "claude", content: valid.content });
-    expect(claudeMock.mock.calls[0][1]).toEqual({ timeout: 7_000, maxRetries: 0 });
+    expect(claudeMock.mock.calls[0][1].timeout).toBeLessThanOrEqual(7_000);
+    expect(claudeMock.mock.calls[0][1].maxRetries).toBe(0);
   });
   it.each([
     { ...valid, targetCriterionId: "unknown" },
@@ -107,6 +119,14 @@ describe("ungraded support generation", () => {
   });
   const words = (count: number) => `${Array.from({ length: count - 4 }, () => "word").join(" ")}. What would you do?`;
   const level2 = { ...input, support: { ...input.support, level: 2 as const } };
+  it("rewrites an overlong Help response once inside the original request budget", async () => {
+    parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: { ...valid, content: words(41) } })
+      .mockResolvedValueOnce({ status: "completed", output_parsed: valid });
+    expect(await generateTutorSupport(input)).toMatchObject({ content: valid.content, source: "openai" });
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    expect(parseMock.mock.calls[1][0].instructions).toContain("previous response exceeded the word limit");
+    expect(parseMock.mock.calls[1][1].timeout).toBeLessThanOrEqual(parseMock.mock.calls[0][1].timeout);
+  });
   it("limits a level 1 plan to 40 words and a level 2 reveal to 60 words", () => {
     expect(validateTutorSupportOutput({ ...valid, content: words(40) }, input)).toBe(words(40));
     expect(validateTutorSupportOutput({ ...valid, content: words(41) }, input)).toBeNull();

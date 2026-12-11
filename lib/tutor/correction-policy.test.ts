@@ -6,6 +6,7 @@ import {
   EXPLICIT_CORRECTION_CONFIDENCE,
   shouldExplicitlyCorrect,
   WRONG_ANSWER_BASIS_PROBE,
+  WRONG_ANSWER_REASSESSMENT,
 } from "@/lib/tutor/correction-policy";
 
 function evaluation(
@@ -53,7 +54,7 @@ describe("wrong-answer correction policy", () => {
 
   it("plainly corrects after the configured one-probe high-confidence wrong streak", () => {
     const reply = buildStudentVisibleTutorReply(current, [evaluation("wrong", 0.94, 3, "different-misconception")], 3, { correctionProbes: 1 });
-    expect(reply).toBe(`That statement is incorrect. ${current.nextQuestion}`);
+    expect(reply).toBe(`That statement is incorrect. ${WRONG_ANSWER_REASSESSMENT}`);
   });
 
   it("supports a two-probe correction threshold", () => {
@@ -62,7 +63,7 @@ describe("wrong-answer correction policy", () => {
     expect(shouldExplicitlyCorrect(current, [first], 3, 2)).toBe(false);
     expect(shouldExplicitlyCorrect(current, [first, second], 3, 2)).toBe(true);
     expect(buildStudentVisibleTutorReply(current, [first, second], 3, { correctionProbes: 2 }))
-      .toBe(`That statement is incorrect. ${current.nextQuestion}`);
+      .toBe(`That statement is incorrect. ${WRONG_ANSWER_REASSESSMENT}`);
   });
 
   it.each(["partial", "vague", "correct"] as const)("never fires for a current %s classification", (classification) => {
@@ -79,7 +80,20 @@ describe("wrong-answer correction policy", () => {
     const previous = evaluation("wrong", 0.96, 3, "unsafe-traction-vector");
     expect(shouldExplicitlyCorrect(current, [previous], 3)).toBe(true);
     expect(buildStudentVisibleTutorReply(current, [previous], 3)).toBe(
-      `That statement is incorrect. ${current.nextQuestion}`,
+      `That statement is incorrect. ${WRONG_ANSWER_REASSESSMENT}`,
     );
+  });
+
+  it("never repeats an incorrect claim as a hypothetical after the verdict", () => {
+    const wrongPlan = "One interpretation is to label both lower second molars horizontal. What do you think?";
+    const reply = buildStudentVisibleTutorReply({ ...current, nextQuestion: wrongPlan }, [evaluation("wrong", 0.94)], 3);
+    expect(reply).toBe(`That statement is incorrect. ${WRONG_ANSWER_REASSESSMENT}`);
+    expect(reply).not.toContain("horizontal");
+  });
+
+  it("preserves a trusted authored reveal when correction and support coincide", () => {
+    const safeCorrectionFollowUp = "The supplied record describes a mesioangular impaction. How would you use this finding?";
+    const reply = buildStudentVisibleTutorReply(current, [evaluation("wrong", 0.94)], 3, { safeCorrectionFollowUp });
+    expect(reply).toBe(`That statement is incorrect. ${safeCorrectionFollowUp}`);
   });
 });

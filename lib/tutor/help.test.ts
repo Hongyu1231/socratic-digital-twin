@@ -9,7 +9,6 @@ import * as retrieval from "@/lib/materials/retrieval";
 import { studentView } from "@/lib/http";
 import {
   HELP_REQUEST_MARKER,
-  HelpGenerationRetryableError,
   canRequestHelp,
   submitStudentAnswer,
   submitTutorHelp,
@@ -158,17 +157,25 @@ describe("ungraded Help turns", () => {
     expect(canRequestHelp(answered)).toBe(true);
   });
 
-  it("throws retryable and saves nothing when level-1 support is unavailable", async () => {
+  it("keeps Help usable with an ungraded deterministic step-up when level-1 support is unavailable", async () => {
+    vi.spyOn(tutor, "getTutorMode").mockReturnValue("openai");
     vi.spyOn(tutor, "evaluateWithFallback").mockResolvedValue(answerResult());
     vi.spyOn(support, "generateTutorSupport").mockResolvedValue(null);
     const started = await start();
     const answered = await submitStudentAnswer(started.session.id, DEMO_STUDENT_ID, "The finding is relevant.", "answer-help-02");
-    const version = answered.session.state.version;
-    await expect(submitTutorHelp(answered.session.id, DEMO_STUDENT_ID, "help-fail-01")).rejects.toBeInstanceOf(HelpGenerationRetryableError);
-    const reloaded = await repository.getSession(answered.session.id);
-    expect(reloaded?.session.state.version).toBe(version);
-    expect(reloaded?.session.messages).toHaveLength(answered.session.messages.length);
-    expect(reloaded?.session.evaluations).toHaveLength(answered.session.evaluations.length);
+    const helped = await submitTutorHelp(answered.session.id, DEMO_STUDENT_ID, "help-fallback-01");
+    expect(helped.session.state.version).toBe(answered.session.state.version + 1);
+    expect(helped.session.messages.at(-1)).toMatchObject({
+      sender: "ai", turnKind: "help", moveType: "hypothetical", supportLevel: 1,
+      supportProvider: "deterministic", supportFallbackFrom: "openai",
+    });
+    expect(helped.session.messages.at(-1)?.content).toBe("One possible plan is to act before checking the available records. What might that plan miss?");
+    expect(helped.session.evaluations).toHaveLength(answered.session.evaluations.length);
+    expect(helped.session.state.phaseProgress?.["1"]).toMatchObject({ supportLevel: 1 });
+    expect(studentView(helped).session.canRequestHelp).toBe(true);
+    const replay = await submitTutorHelp(answered.session.id, DEMO_STUDENT_ID, "help-fallback-01");
+    expect(replay.session).toEqual(helped.session);
+    expect(replay.session.evaluations).toHaveLength(answered.session.evaluations.length);
   });
 
   it("treats a real answer containing the marker words as an ordinary graded answer", async () => {

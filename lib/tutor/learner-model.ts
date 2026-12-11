@@ -32,7 +32,7 @@ export function mergeLearnerEvidence(
   state: LearnerState,
   patch: MemoryPatch,
   classification: Classification,
-  scope?: { phaseOrder: number; phaseComplete: boolean },
+  scope?: { phaseOrder: number; phaseComplete: boolean; phaseCriteriaComplete?: boolean },
 ) {
   if (scope) return mergePhaseEvidence(state, patch, classification, scope);
   let strengths = uniqueRecent([...state.strengths, ...patch.addStrengths]);
@@ -168,15 +168,20 @@ function mergePhaseEvidence(
   state: LearnerState,
   patch: MemoryPatch,
   classification: Classification,
-  scope: { phaseOrder: number; phaseComplete: boolean },
+  scope: { phaseOrder: number; phaseComplete: boolean; phaseCriteriaComplete?: boolean },
 ): Pick<LearnerState, "strengths" | "weaknesses" | "previousErrors" | "phaseEvidence"> {
   // Preserve unscoped legacy feedback instead of guessing which goal it came from.
   const phaseEvidence = evidenceWithLegacy(state);
   const key = String(scope.phaseOrder);
   const previous = phaseEvidence[key] ?? { strengths: [], weaknesses: [], previousErrors: [], completed: false };
-  // "Correct" means the rubric is fulfilled, but a scripted teaching move may
-  // still block progression. Close this phase's gaps only on actual completion.
-  const completed = classification === "correct" && scope.phaseComplete;
+  // A supported answer can still complete every rubric criterion. The caller
+  // supplies that authoritative criterion state separately because the final
+  // answer's quality label may be partial (for example after a Help reveal).
+  // Keep the old classification/phaseComplete path for callers that do not yet
+  // have criterion progress, while requiring explicit phaseCriteriaComplete
+  // for support-assisted completion.
+  const completed = scope.phaseCriteriaComplete === true
+    || (classification === "correct" && scope.phaseComplete);
   const weaknesses = completed ? [] : uniqueRecent([...previous.weaknesses, ...patch.addWeaknesses]);
   const previousErrors = completed ? [] : uniqueRecent([...previous.previousErrors, ...patch.addErrors]);
   const strengths = uniqueRecent([...previous.strengths, ...patch.addStrengths])

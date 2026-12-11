@@ -4,12 +4,15 @@ import type { TutorEvaluateInput, TutorEvaluationResult } from "@/lib/domain";
 import { tutorProviderOutputSchema } from "@/lib/schemas";
 import { normalizeCriterionTags } from "@/lib/tutor/criteria";
 import { createOpenAIClient } from "@/lib/tutor/openai-client";
+import { tutorReasoningOptions } from "@/lib/tutor/openai-options";
 import { buildTutorInput, TUTOR_INSTRUCTIONS, TUTOR_PROMPT_VERSION } from "@/lib/tutor/prompt";
 import { tutorProviderTimeout } from "@/lib/tutor/request-budget";
+import { remainingTutorRequestMs } from "@/lib/tutor/request-budget";
 import {
   ACKNOWLEDGEMENT_RETRY_INSTRUCTIONS,
   acknowledgementDeadline,
   retryAcknowledgement,
+  normalizeAcknowledgement,
 } from "@/lib/tutor/acknowledgement";
 /**
  * Responses API tutor adapter.
@@ -41,6 +44,7 @@ export class OpenAITutor {
       const response = await this.client.responses.parse({
         model: this.model,
         store: false,
+        ...tutorReasoningOptions(this.model, "evaluation"),
         // The cap includes reasoning/formatting tokens, not just visible JSON.
         // Leave room for a multi-criterion evaluation without unbounded retries.
         max_output_tokens: 2400,
@@ -52,12 +56,18 @@ export class OpenAITutor {
       if (response.status !== "completed" || !response.output_parsed) {
         const detail = response.incomplete_details?.reason;
         const reason = response.status === "incomplete" && (detail === "max_output_tokens" || detail === "content_filter") ? detail : null;
-        throw new Error(`OpenAI returned an unusable response status: ${response.status ?? "unknown"}${reason ? ` (${reason})` : ""}`);
+        throw Object.assign(new Error(`OpenAI returned an unusable response status: ${response.status ?? "unknown"}${reason ? ` (${reason})` : ""}`), {
+          code: "unusable_response",
+          responseStatus: response.status ?? "unknown",
+          ...(response.status === "incomplete" && detail ? { reason: detail } : {}),
+        });
       }
 
       const parsed = tutorProviderOutputSchema.safeParse(response.output_parsed);
       if (!parsed.success) {
-        throw new Error("OpenAI returned output that does not match the tutor schema.");
+        throw Object.assign(new Error("OpenAI returned output that does not match the tutor schema."), {
+          code: "output_schema_mismatch",
+        });
       }
 
       // `responses.parse` validates the structured output with the same schema
@@ -71,7 +81,20 @@ export class OpenAITutor {
     // receives only the time left after the first call, never another full
     // provider timeout.
     const deadline = acknowledgementDeadline(input.timeoutMs);
-    const first = await request(this.instructions, tutorProviderTimeout(input.timeoutMs));
+    let first: TutorEvaluationResult;
+    try {
+      first = await request(this.instructions, tutorProviderTimeout(input.timeoutMs));
+    } catch (error) {
+      // JSON Schema cannot express the one-question semantic refinement. Repair
+      // only that known formatting failure, once, within the original budget.
+      const issues = error && typeof error === "object" && "issues" in error ? error.issues : undefined;
+      const questionOnly = Array.isArray(issues) && issues.length > 0
+        && issues.every((issue) => issue?.path?.[0] === "nextQuestion" && issue?.code === "custom");
+      const remaining = questionOnly ? remainingTutorRequestMs(deadline) : 0;
+      if (!remaining) throw error;
+      const repaired = await request(`${this.instructions}\nYour prior nextQuestion failed the one-question format. Return nextQuestion as exactly one plain interrogative sentence ending in exactly one question mark. Even when the answer is wrong, do not omit the follow-up question or ask several questions.`, remaining);
+      return { ...repaired, acknowledgement: normalizeAcknowledgement(repaired.acknowledgement) };
+    }
     return retryAcknowledgement(
       first,
       deadline,

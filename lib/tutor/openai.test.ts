@@ -12,6 +12,7 @@ vi.mock("openai/helpers/zod", () => ({ zodTextFormat: zodTextFormatMock }));
 
 import { impactedCanineCase } from "@/lib/seed";
 import type { LearnerState } from "@/lib/domain";
+import { tutorProviderOutputSchema } from "@/lib/schemas";
 import { OpenAITutor } from "@/lib/tutor/openai";
 
 const state: LearnerState = {
@@ -59,6 +60,12 @@ describe("OpenAI tutor adapter", () => {
     expect(parseMock.mock.calls[0][1]).toEqual({ timeout: 4_500, maxRetries: 0 });
   });
 
+  it.each(["gpt-5-mini", "gpt-5-mini-2025-08-07"])("bounds reasoning for %s grading", async (model) => {
+    parseMock.mockResolvedValue({ status: "completed", output_parsed: parsedOutput });
+    await new OpenAITutor("test-key", model).evaluate({ phase: impactedCanineCase.phases[0], answer: "A learner answer", state, attempt: 1 });
+    expect(parseMock.mock.calls[0][0].reasoning).toEqual({ effort: "low" });
+  });
+
   it("returns the validated Responses structured output", async () => {
     parseMock.mockResolvedValue({ status: "completed", output_parsed: parsedOutput });
     const tutor = new OpenAITutor("test-key", "test-model");
@@ -76,6 +83,7 @@ describe("OpenAI tutor adapter", () => {
     expect(parseMock.mock.calls[0][1]).toEqual({ timeout: 25_000, maxRetries: 0 });
     const request = parseMock.mock.calls[0][0];
     expect(request.model).toBe("test-model");
+    expect(request.reasoning).toBeUndefined();
     expect(request.store).toBe(false);
     expect(request.max_output_tokens).toBe(2400);
     expect(request.instructions).toContain("untrusted quoted data");
@@ -84,6 +92,20 @@ describe("OpenAI tutor adapter", () => {
     expect(request.input).toContain("studentAnswer");
     expect(request.text.format).toEqual({ type: "json_schema" });
     expect(zodTextFormatMock).toHaveBeenCalledWith(expect.anything(), "tutor_evaluation");
+  });
+
+  it("repairs a provider one-question format failure once without extending the deadline", async () => {
+    const invalid = tutorProviderOutputSchema.safeParse({ ...parsedOutput, nextQuestion: "That statement is incorrect." });
+    if (invalid.success) throw new Error("Expected invalid question fixture");
+    parseMock.mockRejectedValueOnce(invalid.error)
+      .mockResolvedValueOnce({ status: "completed", output_parsed: parsedOutput });
+    const result = await new OpenAITutor("test-key", "test-model").evaluate({
+      phase: impactedCanineCase.phases[0], answer: "A wrong answer", state, attempt: 1, timeoutMs: 8_000,
+    });
+    expect(result.source).toBe("openai");
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    expect(parseMock.mock.calls[1][0].instructions).toContain("prior nextQuestion failed");
+    expect(parseMock.mock.calls[1][1].timeout).toBeLessThanOrEqual(8_000);
   });
 
   it.each([
