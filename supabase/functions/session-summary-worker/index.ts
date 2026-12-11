@@ -8,6 +8,7 @@ import {
   parseSummaryProvider,
   reconcileGeneratedSummary,
   SUMMARY_INSTRUCTIONS,
+  summaryPromptPayload,
   validateSummary,
   type SummaryProvider,
   type Summary,
@@ -88,7 +89,7 @@ async function generateClaudeSummary(
         model,
         max_tokens: 850,
         system: SUMMARY_INSTRUCTIONS,
-        messages: [{ role: "user", content: JSON.stringify(payload) }],
+        messages: [{ role: "user", content: JSON.stringify(summaryPromptPayload(payload)) }],
       }),
     },
     timeoutMs,
@@ -176,6 +177,7 @@ async function processJob(
 ): Promise<{ id: string; ok: boolean; error?: string }> {
   try {
     const source = await loadSessionPayload(client, job.session_id);
+    const fallback = validateSummary(source.session.context?.summary);
     const payload: SessionPayload = {
       ...source,
       session: {
@@ -185,19 +187,9 @@ async function processJob(
       },
     };
     const generated = await generateSummary(payload, parseSummaryProvider(env("TUTOR_PROVIDER")), timeoutMs);
-    const deterministic = source.session.context?.summary;
-    let summary = generated.summary;
-    if (deterministic && typeof deterministic === "object") {
-      try {
-        const fallback = validateSummary(deterministic);
-        // The model may improve wording, but it must not change the
-        // deterministic score or claim that an incomplete session is complete.
-        summary = reconcileGeneratedSummary(summary, fallback);
-      } catch {
-        // A legacy/malformed fallback is left untouched; the database still
-        // validates the generated summary before applying it.
-      }
-    }
+    // Both the baseline and generated shape must be valid; a malformed legacy
+    // baseline must never turn this wording task into new clinical grading.
+    const summary = reconcileGeneratedSummary(generated.summary, fallback);
     const { error } = await client.rpc("apply_session_summary_job", {
       p_job_id: job.id,
       p_claim_token: job.claim_token,

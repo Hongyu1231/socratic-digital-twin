@@ -26,7 +26,9 @@ select cron.schedule(
       )
     ),
     body := jsonb_build_object('source', 'supabase-cron', 'requestedAt', now()),
-    timeout_milliseconds := 5000
+    -- The provider alone may take up to 45 seconds. Do not disconnect the
+    -- worker before it has time to apply or fail its leased jobs.
+    timeout_milliseconds := 90000
   ) as request_id
   where exists (
     select 1 from vault.decrypted_secrets where name = 'project_url'
