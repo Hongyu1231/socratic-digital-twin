@@ -12,8 +12,40 @@ import {
   ACKNOWLEDGEMENT_RETRY_INSTRUCTIONS,
   acknowledgementDeadline,
   retryAcknowledgement,
-  normalizeAcknowledgement,
 } from "@/lib/tutor/acknowledgement";
+import { logProviderFailure } from "@/lib/tutor/provider-errors";
+
+/** A full evaluation needs several seconds; with less time left, go straight to the fallback. */
+export const MIN_RETRY_MS = 8_000;
+
+const QUESTION_REPAIR_INSTRUCTIONS = "Your prior nextQuestion failed the one-question format. Return nextQuestion as exactly one plain interrogative sentence ending in exactly one question mark. Even when the answer is wrong, do not omit the follow-up question or ask several questions.";
+
+type UnusableReplyFields = { code?: unknown; responseStatus?: unknown; reason?: unknown; issues?: unknown };
+
+/**
+ * Returns the instructions for one retry of an unusable reply, or null when the
+ * failure must propagate: content filtering, timeouts, rate limits, auth and
+ * anything else that is not a known malformed or incomplete reply.
+ */
+function retryInstructionsFor(error: unknown, instructions: string): string | null {
+  if (!error || typeof error !== "object") return null;
+  // `responses.parse` throws this when a completed reply is not valid JSON.
+  if (error instanceof SyntaxError) return instructions;
+  const { code, responseStatus, reason, issues } = error as UnusableReplyFields;
+
+  // ZodError from `responses.parse`. JSON Schema cannot express the one-question
+  // refinement, so that failure gets a targeted repair instruction.
+  if (Array.isArray(issues) && issues.length > 0) {
+    const questionOnly = issues.every((issue) => issue?.path?.[0] === "nextQuestion" && issue?.code === "custom");
+    return questionOnly ? `${instructions}\n${QUESTION_REPAIR_INSTRUCTIONS}` : instructions;
+  }
+  if (code === "output_schema_mismatch") return instructions;
+  if (code !== "unusable_response") return null;
+  return responseStatus === "completed" || (responseStatus === "incomplete" && reason !== "content_filter")
+    ? instructions
+    : null;
+}
+
 /**
  * Responses API tutor adapter.
  *
@@ -47,7 +79,7 @@ export class OpenAITutor {
         ...tutorReasoningOptions(this.model, "evaluation"),
         // The cap includes reasoning/formatting tokens, not just visible JSON.
         // Leave room for a multi-criterion evaluation without unbounded retries.
-        max_output_tokens: 2400,
+        max_output_tokens: 4000,
         instructions,
         input: inputText,
         text: format,
@@ -77,23 +109,21 @@ export class OpenAITutor {
       return normalizeCriterionTags({ ...parsed.data, acknowledgement: parsed.data.acknowledgement ?? undefined, source: "openai" }, input.phase);
     };
 
-    // Both calls share the caller's remaining request budget. The repair call
-    // receives only the time left after the first call, never another full
-    // provider timeout.
+    // Every call shares the caller's remaining request budget. A retry or
+    // repair receives only the time left, never another full provider timeout.
     const deadline = acknowledgementDeadline(input.timeoutMs);
     let first: TutorEvaluationResult;
     try {
       first = await request(this.instructions, tutorProviderTimeout(input.timeoutMs));
     } catch (error) {
-      // JSON Schema cannot express the one-question semantic refinement. Repair
-      // only that known formatting failure, once, within the original budget.
-      const issues = error && typeof error === "object" && "issues" in error ? error.issues : undefined;
-      const questionOnly = Array.isArray(issues) && issues.length > 0
-        && issues.every((issue) => issue?.path?.[0] === "nextQuestion" && issue?.code === "custom");
-      const remaining = questionOnly ? remainingTutorRequestMs(deadline) : 0;
-      if (!remaining) throw error;
-      const repaired = await request(`${this.instructions}\nYour prior nextQuestion failed the one-question format. Return nextQuestion as exactly one plain interrogative sentence ending in exactly one question mark. Even when the answer is wrong, do not omit the follow-up question or ask several questions.`, remaining);
-      return { ...repaired, acknowledgement: normalizeAcknowledgement(repaired.acknowledgement) };
+      const retryInstructions = retryInstructionsFor(error, this.instructions);
+      if (retryInstructions === null) throw error;
+      const remaining = remainingTutorRequestMs(deadline);
+      if (remaining < MIN_RETRY_MS) throw error;
+      logProviderFailure("Tutor retry", this.mode, error);
+      // If this also fails, its own error reaches the fallback wrapper. The
+      // first failure is already logged, so both causes remain visible.
+      first = await request(retryInstructions, remaining);
     }
     return retryAcknowledgement(
       first,

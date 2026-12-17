@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const parseMock = vi.hoisted(() => vi.fn());
 const zodTextFormatMock = vi.hoisted(() => vi.fn(() => ({ type: "json_schema" })));
@@ -13,7 +13,7 @@ vi.mock("openai/helpers/zod", () => ({ zodTextFormat: zodTextFormatMock }));
 import { impactedCanineCase } from "@/lib/seed";
 import type { LearnerState } from "@/lib/domain";
 import { tutorProviderOutputSchema } from "@/lib/schemas";
-import { OpenAITutor } from "@/lib/tutor/openai";
+import { MIN_RETRY_MS, OpenAITutor } from "@/lib/tutor/openai";
 
 const state: LearnerState = {
   sessionId: crypto.randomUUID(),
@@ -49,9 +49,16 @@ const parsedOutput = {
 };
 
 describe("OpenAI tutor adapter", () => {
+  let errorLog: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
     parseMock.mockReset();
     zodTextFormatMock.mockClear();
+    errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    errorLog.mockRestore();
   });
 
   it("uses only the remaining shared request budget", async () => {
@@ -85,7 +92,7 @@ describe("OpenAI tutor adapter", () => {
     expect(request.model).toBe("test-model");
     expect(request.reasoning).toBeUndefined();
     expect(request.store).toBe(false);
-    expect(request.max_output_tokens).toBe(2400);
+    expect(request.max_output_tokens).toBe(4000);
     expect(request.instructions).toContain("untrusted quoted data");
     expect(request.instructions).toContain("acknowledgement");
     expect(request.instructions).toContain("Do not repeat it inside nextQuestion");
@@ -100,12 +107,12 @@ describe("OpenAI tutor adapter", () => {
     parseMock.mockRejectedValueOnce(invalid.error)
       .mockResolvedValueOnce({ status: "completed", output_parsed: parsedOutput });
     const result = await new OpenAITutor("test-key", "test-model").evaluate({
-      phase: impactedCanineCase.phases[0], answer: "A wrong answer", state, attempt: 1, timeoutMs: 8_000,
+      phase: impactedCanineCase.phases[0], answer: "A wrong answer", state, attempt: 1, timeoutMs: 10_000,
     });
     expect(result.source).toBe("openai");
     expect(parseMock).toHaveBeenCalledTimes(2);
     expect(parseMock.mock.calls[1][0].instructions).toContain("prior nextQuestion failed");
-    expect(parseMock.mock.calls[1][1].timeout).toBeLessThanOrEqual(8_000);
+    expect(parseMock.mock.calls[1][1].timeout).toBeLessThanOrEqual(10_000);
   });
 
   it.each([
@@ -207,23 +214,30 @@ describe("OpenAI tutor adapter", () => {
   it("rejects refusals, incomplete responses, and invalid parsed output", async () => {
     const tutor = new OpenAITutor("test-key", "test-model");
 
-    parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: null });
+    parseMock.mockResolvedValue({ status: "completed", output_parsed: null });
     await expect(tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 })).rejects.toThrow("unusable response status");
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    parseMock.mockReset();
 
-    parseMock.mockResolvedValueOnce({ status: "incomplete", output_parsed: parsedOutput });
+    parseMock.mockResolvedValue({ status: "incomplete", output_parsed: parsedOutput });
     await expect(tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 })).rejects.toThrow("unusable response status");
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    parseMock.mockReset();
 
-    parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: { ...parsedOutput, confidence: 2 } });
+    parseMock.mockResolvedValue({ status: "completed", output_parsed: { ...parsedOutput, confidence: 2 } });
     await expect(tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 })).rejects.toThrow("does not match the tutor schema");
+    expect(parseMock).toHaveBeenCalledTimes(2);
+    parseMock.mockReset();
 
     parseMock.mockRejectedValueOnce(new Error("schema validation failed"));
     await expect(tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 })).rejects.toThrow("schema validation failed");
+    expect(parseMock).toHaveBeenCalledOnce();
   });
 
   it.each([
-    "max_output_tokens",
-    "content_filter",
-  ])("reports only safe metadata for an incomplete %s response", async (reason) => {
+    ["max_output_tokens", 2],
+    ["content_filter", 1],
+  ])("reports only safe metadata for an incomplete %s response", async (reason, calls) => {
     parseMock.mockResolvedValue({
       status: "incomplete",
       incomplete_details: { reason },
@@ -234,7 +248,7 @@ describe("OpenAI tutor adapter", () => {
 
     await expect(tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 }))
       .rejects.toThrow(`OpenAI returned an unusable response status: incomplete (${reason})`);
-    expect(parseMock).toHaveBeenCalledOnce();
+    expect(parseMock).toHaveBeenCalledTimes(calls);
   });
 
   it("does not include unknown incomplete metadata in the error", async () => {
@@ -256,5 +270,111 @@ describe("OpenAI tutor adapter", () => {
     await expect(
       tutor.evaluate({ phase: impactedCanineCase.phases[0], answer: "An answer", state, attempt: 1 }),
     ).rejects.toBe(sdkError);
+  });
+
+  describe("unusable reply retry", () => {
+    const completed = { status: "completed", output_parsed: parsedOutput };
+    const truncated = { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output_parsed: null };
+    const genericZodError = () => {
+      const invalid = tutorProviderOutputSchema.safeParse({ ...parsedOutput, confidence: 2 });
+      if (invalid.success) throw new Error("Expected invalid confidence fixture");
+      return invalid.error;
+    };
+    const evaluate = (timeoutMs = 20_000) => new OpenAITutor("test-key", "test-model").evaluate({
+      phase: impactedCanineCase.phases[0], answer: "private learner answer", state, attempt: 1, timeoutMs,
+    });
+
+    it.each([
+      ["truncated", () => parseMock.mockResolvedValueOnce(truncated)],
+      ["incomplete without a reason", () => parseMock.mockResolvedValueOnce({ status: "incomplete", output_parsed: null })],
+      ["empty", () => parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: null })],
+      ["schema-mismatched", () => parseMock.mockResolvedValueOnce({ status: "completed", output_parsed: { ...parsedOutput, confidence: 2 } })],
+      ["ZodError", () => parseMock.mockRejectedValueOnce(genericZodError())],
+      ["malformed JSON", () => parseMock.mockRejectedValueOnce(new SyntaxError("Unexpected token in private provider output"))],
+    ])("retries a %s reply once with the plain instructions", async (_label, failFirst) => {
+      failFirst();
+      parseMock.mockResolvedValueOnce(completed);
+
+      await expect(evaluate()).resolves.toMatchObject({ classification: "partial", source: "openai" });
+
+      expect(parseMock).toHaveBeenCalledTimes(2);
+      const [firstCall, secondCall] = parseMock.mock.calls;
+      expect(secondCall[0].instructions).toBe(firstCall[0].instructions);
+      expect(secondCall[0].instructions).not.toContain("prior nextQuestion failed");
+      expect(firstCall[0].max_output_tokens).toBe(4000);
+      expect(secondCall[0].max_output_tokens).toBe(4000);
+      expect(secondCall[1].timeout).toBeLessThanOrEqual(20_000);
+      expect(secondCall[1].maxRetries).toBe(0);
+      expect(errorLog).toHaveBeenCalledOnce();
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain("private");
+    });
+
+    it("logs only safe metadata about the first failure", async () => {
+      parseMock.mockResolvedValueOnce({ ...truncated, output_text: "private provider output" }).mockResolvedValueOnce(completed);
+      await evaluate();
+
+      expect(errorLog).toHaveBeenCalledOnce();
+      expect(errorLog).toHaveBeenCalledWith("Tutor retry", expect.objectContaining({
+        provider: "openai", code: "unusable_response", responseStatus: "incomplete", reason: "max_output_tokens",
+      }));
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain("private");
+    });
+
+    it("rejects with the retry error after two failures in a row", async () => {
+      parseMock.mockResolvedValueOnce(truncated).mockResolvedValueOnce({ status: "completed", output_parsed: null });
+      await expect(evaluate()).rejects.toMatchObject({ code: "unusable_response", responseStatus: "completed" });
+      expect(parseMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not retry a content-filtered reply", async () => {
+      parseMock.mockResolvedValue({ status: "incomplete", incomplete_details: { reason: "content_filter" }, output_parsed: null });
+      await expect(evaluate()).rejects.toMatchObject({ code: "unusable_response", reason: "content_filter" });
+      expect(parseMock).toHaveBeenCalledOnce();
+      expect(errorLog).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["timeout", Object.assign(new Error("request timed out"), { name: "APIConnectionTimeoutError" })],
+      ["connection", Object.assign(new Error("connection failed"), { name: "APIConnectionError" })],
+      ["rate limit", Object.assign(new Error("rate limited"), { name: "RateLimitError", status: 429, code: "rate_limit_exceeded" })],
+      ["auth", Object.assign(new Error("unauthorized"), { name: "AuthenticationError", status: 401, code: "invalid_api_key" })],
+    ])("does not retry a %s error", async (_label, sdkError) => {
+      parseMock.mockRejectedValue(sdkError);
+      await expect(evaluate()).rejects.toBe(sdkError);
+      expect(parseMock).toHaveBeenCalledOnce();
+      expect(errorLog).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["retries with exactly", MIN_RETRY_MS, 2],
+      ["does not retry below", MIN_RETRY_MS - 1, 1],
+    ])("%s the minimum remaining budget", async (_label, remaining, calls) => {
+      const now = vi.spyOn(Date, "now").mockReturnValueOnce(1_000).mockReturnValue(21_000 - remaining);
+      const original = genericZodError();
+      parseMock.mockRejectedValueOnce(original).mockResolvedValueOnce(completed);
+      try {
+        const outcome = await evaluate().catch((error: unknown) => error);
+        expect(parseMock).toHaveBeenCalledTimes(calls);
+        if (calls === 1) expect(outcome).toBe(original);
+        else expect(parseMock.mock.calls[1][1]).toEqual({ timeout: remaining, maxRetries: 0 });
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("still repairs the acknowledgement of a successful retry within the remaining budget", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValueOnce(1_000).mockReturnValueOnce(7_000).mockReturnValueOnce(16_000);
+      parseMock
+        .mockResolvedValueOnce(truncated)
+        .mockResolvedValueOnce({ status: "completed", output_parsed: { ...parsedOutput, acknowledgement: null } })
+        .mockResolvedValueOnce({ status: "completed", output_parsed: { ...parsedOutput, acknowledgement: "You identified the finding.", classification: "correct" } });
+      try {
+        await expect(evaluate()).resolves.toMatchObject({ acknowledgement: "You identified the finding.", classification: "partial" });
+        expect(parseMock.mock.calls.map((call) => call[1].timeout)).toEqual([20_000, 14_000, 5_000]);
+        expect(parseMock.mock.calls[2][0].instructions).toContain("repair only the acknowledgement field");
+      } finally {
+        now.mockRestore();
+      }
+    });
   });
 });
